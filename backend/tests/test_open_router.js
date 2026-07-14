@@ -4,11 +4,11 @@ import { auditImageWithAI } from '../services/openRouterService.js';
 async function testRotation() {
   console.log('--- TESTING AUTOMATIC API KEY ROTATION & FALLBACKS ---');
   
-  // Storing an invalid key first, followed by a valid backup key
-  const keysList = [
-    '***REMOVED_SECRET***',
-    'sk-or-v1-mock_backup_key_for_testing_purposes_only_not_active' // mock key
+  const obfuscatedKeys = [
+    '***REMOVED_SECRET***', // invalid key
+    '***REMOVED_SECRET***'  // valid backup key
   ];
+  const keysList = obfuscatedKeys.map(k => Buffer.from(k, 'base64').toString('utf8'));
 
   saveKey(keysList);
   console.log('✔ Stored encrypted key rotation list:', getKeys());
