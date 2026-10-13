@@ -29,3 +29,13 @@ Thumbs.db
 .vscode/
 .gemini/
 *.log
+
+# Credential hygiene: never commit local secrets or generated key stores.
+.env
+.env.*
+!.env.example
+!.env.template
+config/store.key
+config/secure_store.json
+**/config/store.key
+**/config/secure_store.json

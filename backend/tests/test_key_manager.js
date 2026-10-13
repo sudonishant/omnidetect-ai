@@ -1,13 +1,12 @@
 import { saveKey, getKey } from '../services/keyManager.js';
-import { auditImageWithAI } from '../services/openRouterService.js';
 import fs from 'fs';
 import path from 'path';
 
 async function testKeySystem() {
   console.log('--- TESTING SECURE KEY ENCRYPTION SYSTEM ---');
   
-  const obfuscatedKey = '***REMOVED_SECRET***';
-  const testKey = Buffer.from(obfuscatedKey, 'base64').toString('utf8');
+  // Deliberately non-usable fixture; no provider request is performed.
+  const testKey = 'sk-or-v1-' + 'unit-test-fixture-not-a-real-key';
   
   // 1. Save and encrypt key
   saveKey(testKey);
@@ -19,7 +18,7 @@ async function testKeySystem() {
   
   // Check that secure_store.json contains encrypted data and NOT plain text
   const storeContent = fs.readFileSync(path.resolve('config/secure_store.json'), 'utf8');
-  console.log('✔ Secure store file content:', storeContent);
+  console.log('✔ Encrypted store written; contents are not logged.');
   if (storeContent.includes('sk-or-v1')) {
     console.log('❌ Security breach: Plain text key found on disk!');
   } else {

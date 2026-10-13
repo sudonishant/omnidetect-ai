@@ -4,14 +4,17 @@ import { auditImageWithAI } from '../services/openRouterService.js';
 async function testRotation() {
   console.log('--- TESTING AUTOMATIC API KEY ROTATION & FALLBACKS ---');
   
-  const obfuscatedKeys = [
-    '***REMOVED_SECRET***', // invalid key
-    '***REMOVED_SECRET***'  // valid backup key
-  ];
-  const keysList = obfuscatedKeys.map(k => Buffer.from(k, 'base64').toString('utf8'));
+  const keysList = (process.env.OPENROUTER_API_KEY || '')
+    .split(/[\n,\s;]+/)
+    .map(key => key.trim())
+    .filter(Boolean);
+  if (!keysList.length) {
+    console.log('SKIPPED: set OPENROUTER_API_KEY to run this opt-in integration test.');
+    return;
+  }
 
   saveKey(keysList);
-  console.log('✔ Stored encrypted key rotation list:', getKeys());
+  console.log(`✔ Stored ${getKeys().length} provider key(s); values are not logged.`);
 
   const mockMetrics = {
     aiProbability: 99,
@@ -21,7 +24,7 @@ async function testRotation() {
     geometryCheck: { boundarySharpnessScore: 65, doubleCompressionRatio: 0.85, medianBlurRatio: 0.25 }
   };
 
-  console.log('⚡ Sending request. Key Index 0 should fail/rotate, Key Index 1 should succeed...');
+  console.log('Sending an opt-in provider request using environment-configured keys.');
   const explanation = await auditImageWithAI(mockMetrics);
   console.log('\nFinal AI Auditor Response:');
   console.log('=======================');

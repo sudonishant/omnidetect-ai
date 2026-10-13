@@ -1,17 +1,15 @@
 import { saveKey, getKeys } from '../services/keyManager.js';
 
-// Base64 encoded keys to prevent automated detection/search index matches
-const obfuscatedKeys = [
-  '***REMOVED_SECRET***',
-  '***REMOVED_SECRET***',
-  '***REMOVED_SECRET***',
-  '***REMOVED_SECRET***',
-  '***REMOVED_SECRET***'
-];
+// Supply freshly rotated keys through a server-side environment variable only.
+const actualKeys = (process.env.OPENROUTER_API_KEY || '')
+  .split(/[\n,\s;]+/)
+  .map(key => key.trim())
+  .filter(Boolean);
 
-const actualKeys = obfuscatedKeys.map(key => Buffer.from(key, 'base64').toString('utf8'));
+if (actualKeys.length === 0) {
+  throw new Error('OPENROUTER_API_KEY must be configured outside source control');
+}
 
 saveKey(actualKeys);
-console.log('✔ Successfully saved and encrypted the 5 OpenRouter keys on disk.');
-console.log('✔ Loaded keys list verification:', getKeys());
+console.log(`Saved ${getKeys().length} provider key(s); values are never logged.`);
 export default actualKeys;
