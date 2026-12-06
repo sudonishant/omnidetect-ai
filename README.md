@@ -1,159 +1,136 @@
-<p align="center">
-  <img src="screenshots/animated_banner.svg" width="100%" alt="OmniDetect AI Animated Banner" />
-</p>
+# OmniDetect AI — Media Forensics & AI Detection Suite
 
-# 🕵️‍♂️ OmniDetect AI: Full-Stack Media Metadata Forensics & AI Detection Platform
+OmniDetect AI is a full-stack forensic analysis application for inspecting **text documents (PDF, DOCX, TXT/MD)**, **images (PNG, JPG, WEBP, AVIF)**, and **audio recordings (MP3, WAV, FLAC, OGG, M4A)** for indicators of AI generation or post-processing.
 
-<p align="center">
-  <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fsudonishant%2Fomnidetect-ai&root-directory=frontend&env=VITE_BACKEND_URL" target="_blank">
-    <img src="https://vercel.com/button" alt="Deploy with Vercel"/>
-  </a>
-  <a href="https://render.com/deploy?repo=https://github.com/sudonishant/omnidetect-ai" target="_blank">
-    <img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render"/>
-  </a>
-</p>
-
-<p align="center">
-  <a href="https://opensource.org/licenses/MIT" target="_blank">
-    <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"/>
-  </a>
-  <img src="https://img.shields.io/badge/Node.js-%3E%3D%2018.0.0-339933?style=flat&logo=node.js" alt="Node.js"/>
-  <img src="https://img.shields.io/badge/React-20232A?style=flat&logo=react&logoColor=61DAFB" alt="React"/>
-  <img src="https://img.shields.io/badge/Vite-646CFF?style=flat&logo=vite&logoColor=white" alt="Vite"/>
-  <img src="https://img.shields.io/badge/SQLite-003B57?style=flat&logo=sqlite&logoColor=white" alt="SQLite"/>
-</p>
-
-🔗 **Live Web Workspace: [omnidetect.vercel.app](https://omnidetect.vercel.app/)**
-
-An advanced, full-stack cybersecurity forensics and media telemetry platform designed to extract deep metadata parameters, geo-coordinates, structure anomalies, and editing traces from uploaded files. **OmniDetect AI** provides a unified diagnostic pipeline for images, audio tracks, PDFs, and Word documents, alerting auditors to potential manipulation.
-
-```mermaid
-graph TD
-    A[User Drag-n-Drop File Upload] -->|React Frontend UI| B[Vite Web Server]
-    B -->|REST API & Multer| C(Express Gateway Server)
-    C -->|exifr / music-metadata / pdf-parse| D[Deep Forensics Parser Engines]
-    D -->|Real-time Socket.io Logs| E[Interactive Audit Dashboard]
-    D -->|JSON Metadata Records| F[(SQLite Database Cache)]
-```
+It supports two execution modes automatically:
+1. **Express Backend Proxy Mode** *(recommended for production)* — keeps API keys strictly server-side, stores scan history in SQLite, extracts PDF layout bounding boxes via `pdfjs-dist`, analyzes images with `sharp`, parses audio tags with `music-metadata`, and generates downloadable PDF reports.
+2. **Browser Standalone Mode** — works directly on static hosts (e.g. Vercel with `root-directory=frontend`) when no backend is reachable, running local deterministic heuristics, PDF highlighting, and report generation client-side.
 
 ---
 
-## 🖥️ Platform Previews
+## Key Capabilities
 
-<p align="center">
-  <img src="screenshots/dashboard_view.png" width="90%" alt="Forensics Dashboard Main View" />
-  <br />
-  <em>Figure 1: Main Forensics Dashboard workspace containing the drag-n-drop file upload interface.</em>
-</p>
+- **Document & Text Forensics**
+  - Extracts paragraph blocks from `.pdf` (preserving `pageNumber` and `bbox` coordinates via `pdfjs-dist`), `.docx` (`mammoth`), and plain text. Legacy binary `.doc` files are rejected cleanly with guidance to convert to `.docx`/PDF.
+  - Excludes quoted blocks, short snippets (`< 10 words`), and `References` / `Bibliography` sections (with live toggleable re-scoring in the UI).
+  - 7-metric local linguistic heuristic (multi-word transition matching, burstiness, bigram entropy, buzzword density, average word length, punctuation uniformity, repetition).
+  - Optional neural classification via **Hugging Face Inference Router** (`router.huggingface.co/hf-inference/models`, requires `HF_API_TOKEN`) and LLM audit/rewriting via **OpenRouter** (`OPENROUTER_API_KEY`) with key rotation and local fallback.
+  - Export **dark-themed Forensic Report PDFs** (WinAnsi-sanitized text, multi-page background fill) and **Highlighted PDFs** overlaid directly onto uploaded PDFs.
+  - Built-in **Rewrite / Humanize** side-by-side comparison with honest local heuristic re-scoring of rewritten text.
 
-<br />
+- **Image Forensics (Deterministic)**
+  - Pure-JS PNG `tEXt`/`iTXt` prompt & workflow chunk inspection (Stable Diffusion, ComfyUI, Midjourney, Automatic1111, etc.) + EXIF software tags (`exifr`) + C2PA/SynthID marker scanning *(note: markers are detected heuristically; cryptographic signature verification is not performed)*.
+  - Deterministic Mulberry32 PRNG sampling across Sobel edge checks, boundary sharpness, PRNU noise variance, and median-filter residual checks so repeated scans of the same asset produce identical scores.
+  - Error Level Analysis (ELA) and forensic heatmap generation with adjustable overlay opacity.
+  - Pixel-level flat-color digital graphic / screenshot heuristic (filenames alone never bypass scoring).
 
-<p align="center">
-  <img src="screenshots/image_detector.png" width="48%" alt="AI Detection & Image Analysis" />
-  <img src="screenshots/metadata_analysis.png" width="48%" alt="Deep Metadata Analysis" />
-  <br />
-  <em>Figure 2: AI Detection probability charts (left) and deep file metadata properties inspector (right).</em>
-</p>
-
----
-
-## 🚀 Key Features
-
-*   **Multi-Modal Media Forensics**:
-    *   **Images**: Extracts EXIF camera metadata, lens properties, software modifiers, and camera geolocation coordinate pins (`exifr` engine).
-    *   **Audio**: Analyzes container headers, bitrate logs, codecs, and audio tag layers (`music-metadata`).
-    *   **Documents**: Parses document revisions, author metadata, edit counts, and text strings from PDFs (`pdf-parse`) and Word files (`mammoth`).
-*   **Real-time WebSocket Logs**: Integrated Socket.io messaging pipeline pushing scanning steps and audit progress statistics instantly to the client.
-*   **Frosted Glassmorphic Dashboard**: Modern, Apple-style React dashboard UI featuring file upload dropzones, circular progress meters, and dynamic metadata property tables.
-*   **Structured Local Storage**: Keeps record logs and transaction history saved in a high-performance SQLite database (`better-sqlite3`).
+- **Audio Forensics**
+  - Strict word-boundary signature detection for **Suno**, **Udio**, and **ElevenLabs** (avoids false positives on `"audio"` or `"studio"`).
+  - Supports `music-metadata` v11 `IComment[]` structured comment arrays and RIFF/WAV header container parsing in the browser.
 
 ---
 
-## 🛠️ Tech Stack
+## Security & Hardening
 
-| Module | Core Technology | Role |
-| --- | --- | --- |
-| **Frontend HUD** | React / Vite | Interactive drag-and-drop audit workspace. |
-| **Backend API** | Node.js / Express | Handlers for file uploads and stream pipelines. |
-| **Database** | SQLite (`better-sqlite3`) | Persistent audit trails and logs records. |
-| **WebSocket** | Socket.io | Real-time scan telemetry transmission. |
+- **Server-side keys**: Stored via `OPENROUTER_API_KEY` env var (preferred) or encrypted locally at rest with **AES-256-GCM** (96-bit IV + authentication tag, `0600` file permissions).
+- **Authenticated admin route**: `POST /api/settings/key` requires `ADMIN_API_TOKEN` via `Authorization: Bearer <token>` or `X-Admin-Token` using constant-time SHA-256 digest comparison (fails closed with `503` when unset).
+- **Browser standalone keys**: Optional user-supplied OpenRouter keys in Settings are held **only in tab memory** (never written to `localStorage`) and expire on reload or after 24 hours.
+- **CORS, rate limiting & headers**: Configurable `ALLOWED_ORIGINS` allowlist on Express + Socket.IO, in-memory rate limiters, `5mb` JSON limit, `30mb` Multer upload cap with JSON error handling, security headers (`nosniff`, `DENY`, `no-referrer`), and strict `scanId` path-containment validation on downloads.
+- **Prompt isolation**: Untrusted document samples sent to OpenRouter are wrapped in XML delimiters (`<document_sample>`, `<source_text>`, `<text_block>`) with explicit system-prompt instructions to ignore embedded directives.
+
+See [`SECURITY_REMEDIATION.md`](./SECURITY_REMEDIATION.md) for historical key remediation details.
 
 ---
 
-## 📥 Getting Started
+## Prerequisites
 
-### Prerequisites
+- **Node.js `>= 22.13.0`** (LTS) and npm `>= 10`
 
-*   **Node.js (>= 18.0.0)**
-*   **npm**
+---
 
-### Quick Start Installation
-
-We provide unified commands to install packages across the root, frontend, and backend folders automatically.
+## Quick Start
 
 ```bash
-# 1. Clone the repository
-git clone https://github.com/sudonishant/omnidetect-ai.git
-cd omnidetect-ai
-
-# 2. Run the automated setup tool to install all directories dependencies
+# 1. Install all dependencies (root, backend, frontend)
 npm run install:all
 
-# 3. Spin up both backend and frontend servers concurrently in dev mode
+# 2. Configure backend environment (optional for local heuristic mode)
+cp .env.example backend/.env
+
+# 3. Start backend (port 5000) and Vite frontend (port 5173) concurrently
 npm run dev
 ```
 
-Open **[http://localhost:5173](http://localhost:5173)** in your browser to access the interactive forensics dashboard.
+Open `http://localhost:5173`. Vite automatically proxies `/api/*` and `/socket.io/*` requests to `http://127.0.0.1:5000`.
+
+### Available Scripts
+
+| Command | Description |
+| --- | --- |
+| `npm run install:all` | Install root, backend, and frontend dependencies |
+| `npm run dev` | Run Express backend and Vite frontend together |
+| `npm run dev:backend` | Run only the Express backend |
+| `npm run dev:frontend` | Run only the Vite frontend |
+| `npm run lint` | Lint frontend with `oxlint` |
+| `npm run build` | Build production frontend bundle (`frontend/dist`) |
+| `npm test` | Run isolated `node:test` backend & module-sync suite |
+
+### Optional Live OpenRouter Integration Test
+
+```bash
+RUN_INTEGRATION_TESTS=true OPENROUTER_API_KEY=sk-or-v1-... npm test
+```
 
 ---
 
-## 📁 Repository Structure
+## Backend API Endpoints
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/health` | Liveness and configuration status (no secrets exposed) |
+| `GET` | `/api/settings/key/status` | Whether OpenRouter keys are configured (`env` / `store` / `none`) |
+| `POST` | `/api/settings/key` | Save or clear encrypted local keys (`ADMIN_API_TOKEN` required) |
+| `POST` | `/api/scan` | Block-level document/text scan (`multipart/form-data` or JSON) with option-aware SQLite caching & PDF generation |
+| `GET` | `/api/scan/:scanId` | Fetch cached scan metadata & blocks |
+| `GET` | `/api/scan/:scanId/download/:type` | Download `report` or `highlighted` PDF for a completed scan |
+| `POST` | `/api/detect/text` | Single-shot text heuristic + optional OpenRouter audit |
+| `POST` | `/api/detect/image` | Deterministic image forensic scan + ELA/heatmap |
+| `POST` | `/api/detect/audio` | Audio container & metadata forensic scan |
+| `POST` | `/api/detect/metadata` | Raw EXIF, PNG chunk, audio tag, and SHA-256 inspection |
+| `POST` | `/api/humanize` | Rewrite flagged text via OpenRouter (or local fallback) with real local heuristic re-check |
+
+---
+
+## Deployment
+
+- **Frontend (Vercel)**: Set Root Directory to `frontend`, Build Command `npm run build`, Output Directory `dist`. Set `VITE_BACKEND_URL` to your deployed backend URL (or leave blank for Browser Standalone Mode).
+- **Backend (Render)**: Deploy directly using the included [`render.yaml`](./render.yaml) blueprint and configure `ALLOWED_ORIGINS`, `ADMIN_API_TOKEN`, and optional `OPENROUTER_API_KEY` / `HF_API_TOKEN` in Render's environment settings.
+
+---
+
+## Project Structure
 
 ```text
 omnidetect-ai/
-├── package.json           # Root task orchestrator (npm run dev)
-├── package-lock.json
-├── .gitignore             # Ignored directories
-├── README.md              # Project documentation
-├── backend/               # Express API and sqlite store
-│   ├── server.js          # Entrypoint server
-│   ├── package.json
-│   ├── config/            # DB settings
-│   ├── data/              # SQLite cache database
-│   └── services/          # EXIF & PDF parse utilities
-└── frontend/              # React & Vite client
-    ├── index.html         # Main dashboard template
-    ├── vite.config.js     # Dev proxy rules
-    ├── package.json
-    └── src/
-        ├── app.jsx        # Client rendering entry
-        └── components/    # Telemetry dials and property tables
+├── backend/
+│   ├── server.js               # Express + Socket.IO API server
+│   ├── scripts/
+│   │   └── save_actual_keys.js # CLI helper to seed AES-256-GCM key store from backend/.env
+│   ├── services/               # Forensic analyzers, PDF annotator/reporter, SQLite cache
+│   └── tests/                  # Isolated node:test unit & integration tests
+├── frontend/
+│   ├── src/
+│   │   ├── App.jsx             # Main dual-mode scanner UI
+│   │   ├── config.js           # Relative / VITE_BACKEND_URL API helper
+│   │   ├── components/         # ScanResultsPage, Settings, UI primitives
+│   │   └── services/           # Self-contained browser forensic & PDF services
+│   └── vite.config.js          # Dev server with /api & /socket.io proxy
+├── .github/workflows/ci.yml    # GitHub Actions: lint, build, test on Node 22
+├── .env.example                # Documented environment variables
+├── render.yaml                 # Render backend deployment blueprint
+└── LICENSE                     # MIT License
 ```
 
-## 🤝 Contributing
+## License
 
-Contributions make the open-source community an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**.
-
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
----
-
-## ⭐ Star History
-
-We appreciate your support! If you find this platform helpful, please consider leaving a star to help others discover it.
-
-<p align="center">
-  <a href="https://star-history.com/#sudonishant/omnidetect-ai&amp;Date" target="_blank">
-    <img src="https://api.star-history.com/svg?repos=sudonishant/omnidetect-ai&amp;type=Date" width="100%" alt="Star History Chart" />
-  </a>
-</p>
-
----
-
-## 📄 License
-
-Distributed under the MIT License. See `LICENSE` for details. Created with 💻 by [sudonishant](https://github.com/sudonishant).
+[MIT](./LICENSE)

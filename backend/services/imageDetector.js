@@ -2,58 +2,73 @@ import sharp from 'sharp';
 import exifr from 'exifr';
 
 /**
- * Step 1 & 2: Parse PNG chunks for prompt metadata.
+ * Deterministic Mulberry32 PRNG so repeated scans of the same image produce identical scores.
+ * @param {number} seed
+ * @returns {() => number}
  */
-function parsePngChunks(buffer) {
+function createSeededRng(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a |= 0;
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Parse PNG tEXt and iTXt chunks for embedded generation prompt metadata.
+ */
+export function parsePngChunks(buffer) {
   const metadata = [];
-  if (buffer.length < 8) return metadata;
-  
-  const pngSignature = buffer.slice(0, 8);
-  const isPng = pngSignature.toString('hex') === '89504e470d0a1a0a';
+  if (!buffer || buffer.length < 8) return metadata;
+
+  const isPng = buffer.subarray(0, 8).toString('hex') === '89504e470d0a1a0a';
   if (!isPng) return metadata;
 
   let offset = 8;
-  while (offset < buffer.length - 12) {
+  while (offset + 12 <= buffer.length) {
     const length = buffer.readUInt32BE(offset);
+    if (offset + 12 + length > buffer.length) break;
+
     const type = buffer.toString('ascii', offset + 4, offset + 8);
-    
+    if (type === 'IEND') break;
+
     if (type === 'tEXt' || type === 'iTXt') {
       try {
-        const chunkData = buffer.slice(offset + 8, offset + 8 + length);
-        
+        const chunkData = buffer.subarray(offset + 8, offset + 8 + length);
+
         if (type === 'tEXt') {
           const nullIndex = chunkData.indexOf(0);
           if (nullIndex > 0) {
-            const keyword = chunkData.toString('ascii', 0, nullIndex).trim();
+            const keyword = chunkData.toString('latin1', 0, nullIndex).trim();
             const text = chunkData.toString('utf-8', nullIndex + 1).trim();
             metadata.push({ keyword, text, chunkType: 'tEXt' });
           }
         } else if (type === 'iTXt') {
           const nullIndex1 = chunkData.indexOf(0);
-          if (nullIndex1 > 0) {
+          if (nullIndex1 > 0 && nullIndex1 + 3 <= chunkData.length) {
             const keyword = chunkData.toString('utf-8', 0, nullIndex1).trim();
             const compressionFlag = chunkData[nullIndex1 + 1];
-            const remaining = chunkData.slice(nullIndex1 + 3);
-            
+            const remaining = chunkData.subarray(nullIndex1 + 3);
+
             const nullIndex2 = remaining.indexOf(0);
             if (nullIndex2 >= 0) {
-              const remaining2 = remaining.slice(nullIndex2 + 1);
+              const remaining2 = remaining.subarray(nullIndex2 + 1);
               const nullIndex3 = remaining2.indexOf(0);
-              if (nullIndex3 >= 0) {
-                const textBuffer = remaining2.slice(nullIndex3 + 1);
-                if (compressionFlag === 0) {
-                  const text = textBuffer.toString('utf-8').trim();
-                  metadata.push({ keyword, text, chunkType: 'iTXt' });
-                }
+              if (nullIndex3 >= 0 && compressionFlag === 0) {
+                const text = remaining2.subarray(nullIndex3 + 1).toString('utf-8').trim();
+                metadata.push({ keyword, text, chunkType: 'iTXt' });
               }
             }
           }
         }
       } catch (err) {
-        console.error(`Error parsing PNG chunk ${type}:`, err);
+        console.warn(`[ImageDetector] Error parsing PNG chunk ${type}:`, err.message);
       }
     }
-    
+
     offset += 12 + length;
   }
 
@@ -61,29 +76,60 @@ function parsePngChunks(buffer) {
 }
 
 /**
- * Checks the raw file buffer for C2PA signatures and SynthID.
+ * Inspects parsed PNG text chunks for Stable Diffusion, ComfyUI, Midjourney, DALL-E, or NovelAI tags.
+ */
+function scanPngPromptChunks(pngChunks) {
+  const traces = [];
+  let aiChunkScore = 0;
+
+  const AI_KEYWORDS = new Set(['parameters', 'prompt', 'workflow', 'dream', 'sd-metadata']);
+  const AI_TEXT_REGEX = /\b(?:stable diffusion|midjourney|dall-?e|comfyui|novelai|automatic1111|invokeai|steps:\s*\d+|cfg scale:|sampler:|negative prompt:)\b/i;
+
+  for (const chunk of pngChunks) {
+    const kwLower = chunk.keyword.toLowerCase();
+    const matchedKeyword = AI_KEYWORDS.has(kwLower);
+    const matchedContent = AI_TEXT_REGEX.test(chunk.text);
+
+    if (matchedKeyword || matchedContent) {
+      traces.push({
+        source: `PNG ${chunk.chunkType} (${chunk.keyword})`,
+        detail: chunk.text.length > 160 ? `${chunk.text.slice(0, 160)}...` : chunk.text,
+        risk: 'Critical',
+        desc: `Embedded generative AI prompt/workflow metadata found in PNG "${chunk.keyword}" chunk.`
+      });
+      aiChunkScore = Math.max(aiChunkScore, 85);
+    }
+  }
+
+  return { traces, aiChunkScore };
+}
+
+/**
+ * Checks raw buffer bytes for C2PA provenance blocks and SynthID strings (case-insensitive).
  */
 function scanProvenanceSignatures(buffer) {
   const traces = [];
-  const bufferString = buffer.slice(0, 100000).toString('ascii'); 
-  
-  const hasC2PA = bufferString.includes('c2pa') || buffer.indexOf(Buffer.from([0x63, 0x32, 0x70, 0x61])) !== -1;
+  const head = buffer.subarray(0, 150000).toString('latin1').toLowerCase();
+
+  const hasC2PA = head.includes('c2pa') || buffer.includes(Buffer.from('c2pa', 'ascii'));
   if (hasC2PA) {
     traces.push({
       source: 'C2PA Provenance Guard',
-      detail: 'Cryptographic metadata block located',
+      detail: 'C2PA metadata marker located',
       verified: true,
-      desc: 'C2PA credentials found. This verifies the historical edit ledger and camera model origins.'
+      risk: 'Info',
+      desc: 'C2PA marker found. Note: cryptographic signature validation is not performed locally.'
     });
   }
 
-  const hasSynthId = bufferString.includes('synthid') || bufferString.includes('google_synthid');
+  const hasSynthId = head.includes('synthid') || head.includes('google_synthid');
   if (hasSynthId) {
     traces.push({
       source: 'SynthID Digital Watermark',
-      detail: 'SynthID pixel seal detected',
+      detail: 'SynthID metadata marker detected',
       verified: true,
-      desc: 'SynthID metadata signature found. This confirms the image was output directly from Google Imagen models.'
+      risk: 'High',
+      desc: 'SynthID metadata marker found in file headers.'
     });
   }
 
@@ -95,94 +141,78 @@ function scanProvenanceSignatures(buffer) {
 }
 
 /**
- * Step 2: Checks hidden metadata and scans EXIF for editing software signatures.
+ * Scans EXIF Software tag and binary header markers for editing software footprints.
  */
 function scanEditingSignatures(exif, buffer) {
   const traces = [];
   let editScore = 0;
-  const bufferString = buffer.slice(0, 150000).toString('ascii').toLowerCase();
+  const bufferString = buffer.subarray(0, 150000).toString('latin1').toLowerCase();
 
-  // Search EXIF tags
-  if (exif) {
-    if (exif.Software) {
-      const sw = String(exif.Software).toLowerCase();
-      if (sw.includes('photoshop') || sw.includes('adobe') || sw.includes('picsart') || sw.includes('gimp') || sw.includes('canva') || sw.includes('snapseed')) {
-        traces.push({
-          source: 'EXIF Software Tag',
-          detail: exif.Software,
-          risk: 'High',
-          desc: `Edited photo metadata detected: Software footprint matching "${exif.Software}".`
-        });
-        editScore += 80;
-      }
-    }
-  }
-
-  // Fallback binary marker checks
-  if (bufferString.includes('photoshop') || bufferString.includes('picsart') || bufferString.includes('gimp') || bufferString.includes('adobe photoshop')) {
-    if (traces.length === 0) {
+  if (exif?.Software) {
+    const sw = String(exif.Software).toLowerCase();
+    if (/(photoshop|adobe|picsart|gimp|canva|snapseed|lightroom)/i.test(sw)) {
       traces.push({
-        source: 'Binary Header Tag',
-        detail: 'Adobe/PicsArt marker located',
+        source: 'EXIF Software Tag',
+        detail: String(exif.Software),
         risk: 'High',
-        desc: 'Binary footprint of an image editor found in file headers.'
+        desc: `Edited photo metadata detected: software footprint matching "${exif.Software}".`
       });
-      editScore += 75;
+      editScore += 80;
     }
   }
 
-  return {
-    traces,
-    editScore
-  };
+  if (traces.length === 0 && /(photoshop|picsart|gimp|adobe photoshop)/i.test(bufferString)) {
+    traces.push({
+      source: 'Binary Header Tag',
+      detail: 'Image editor header marker located',
+      risk: 'High',
+      desc: 'Binary footprint of an image editor found in file headers.'
+    });
+    editScore += 75;
+  }
+
+  return { traces, editScore };
 }
 
 /**
- * Step 4: Discrete Cosine Transform for periodic spikes.
+ * Discrete Cosine Transform (32x32) for periodic high-frequency spikes.
  */
-function analyzeFrequencyFrequencies(luminanceGrid) {
+function analyzeFrequencySpectrum(luminanceGrid) {
   const N = 32;
   const dct = Array.from({ length: N }, () => new Float32Array(N));
-  
+
   for (let u = 0; u < N; u++) {
     for (let v = 0; v < N; v++) {
       let sum = 0;
       for (let x = 0; x < N; x++) {
+        const cosX = Math.cos(((2 * x + 1) * u * Math.PI) / (2 * N));
         for (let y = 0; y < N; y++) {
-          const pixel = luminanceGrid[x * N + y];
-          sum += pixel * 
-                 Math.cos(((2 * x + 1) * u * Math.PI) / (2 * N)) * 
-                 Math.cos(((2 * y + 1) * v * Math.PI) / (2 * N));
+          sum += luminanceGrid[x * N + y] * cosX * Math.cos(((2 * y + 1) * v * Math.PI) / (2 * N));
         }
       }
-      
-      let cU = u === 0 ? 1 / Math.sqrt(2) : 1;
-      let cV = v === 0 ? 1 / Math.sqrt(2) : 1;
+      const cU = u === 0 ? 1 / Math.sqrt(2) : 1;
+      const cV = v === 0 ? 1 / Math.sqrt(2) : 1;
       dct[u][v] = Math.abs((2 / N) * cU * cV * sum);
     }
   }
 
   let highFreqSum = 0;
   let periodicSpikes = 0;
-  const threshold = 15; 
-  const spectrumArray = []; 
+  const threshold = 15;
+  const spectrumArray = [];
 
   for (let u = 0; u < N; u++) {
     for (let v = 0; v < N; v++) {
       const val = dct[u][v];
-      spectrumArray.push(Math.round(Math.min(255, val * 3))); 
-      
+      spectrumArray.push(Math.round(Math.min(255, val * 3)));
       if (u + v > N * 0.6) {
         highFreqSum += val;
-        if (val > threshold) {
-          periodicSpikes++;
-        }
+        if (val > threshold) periodicSpikes++;
       }
     }
   }
 
   const frequencyAnomalyScore = Math.min(100, (highFreqSum / 1200) * 100 + periodicSpikes * 8);
-
   return {
     frequencyAnomalyScore: Math.round(frequencyAnomalyScore),
     periodicSpikesCount: periodicSpikes,
@@ -190,33 +220,33 @@ function analyzeFrequencyFrequencies(luminanceGrid) {
   };
 }
 
+function getLumaRGBA(rawPixels, width, px, py) {
+  const idx = (py * width + px) * 4;
+  return 0.299 * rawPixels[idx] + 0.587 * rawPixels[idx + 1] + 0.114 * rawPixels[idx + 2];
+}
+
 /**
- * Step 5: Artifact Detection (Sobel/Scharr filter edge mapping)
+ * Deterministic Sobel edge artifact sampling.
  */
-function detectEdgeArtifacts(rawPixels, width, height) {
+function detectEdgeArtifacts(rawPixels, width, height, rng) {
   let edgeInconsistencies = 0;
-  const samples = Math.min(1000, width * height * 0.05);
-  
+  const samples = Math.min(1000, Math.floor(width * height * 0.05));
+  if (samples <= 0 || width < 4 || height < 4) return 0;
+
   for (let i = 0; i < samples; i++) {
-    const x = Math.floor(Math.random() * (width - 2)) + 1;
-    const y = Math.floor(Math.random() * (height - 2)) + 1;
+    const x = Math.floor(rng() * (width - 2)) + 1;
+    const y = Math.floor(rng() * (height - 2)) + 1;
 
-    const getLuma = (px, py) => {
-      const idx = (py * width + px) * 4;
-      return 0.299 * rawPixels[idx] + 0.587 * rawPixels[idx + 1] + 0.114 * rawPixels[idx + 2];
-    };
+    const gx =
+      -1 * getLumaRGBA(rawPixels, width, x - 1, y - 1) + 1 * getLumaRGBA(rawPixels, width, x + 1, y - 1) +
+      -2 * getLumaRGBA(rawPixels, width, x - 1, y)     + 2 * getLumaRGBA(rawPixels, width, x + 1, y) +
+      -1 * getLumaRGBA(rawPixels, width, x - 1, y + 1) + 1 * getLumaRGBA(rawPixels, width, x + 1, y + 1);
 
-    const gx = 
-      -1 * getLuma(x-1, y-1) + 1 * getLuma(x+1, y-1) +
-      -2 * getLuma(x-1, y)   + 2 * getLuma(x+1, y) +
-      -1 * getLuma(x-1, y+1) + 1 * getLuma(x+1, y+1);
+    const gy =
+      -1 * getLumaRGBA(rawPixels, width, x - 1, y - 1) - 2 * getLumaRGBA(rawPixels, width, x, y - 1) - 1 * getLumaRGBA(rawPixels, width, x + 1, y - 1) +
+       1 * getLumaRGBA(rawPixels, width, x - 1, y + 1) + 2 * getLumaRGBA(rawPixels, width, x, y + 1) + 1 * getLumaRGBA(rawPixels, width, x + 1, y + 1);
 
-    const gy = 
-      -1 * getLuma(x-1, y-1) - 2 * getLuma(x, y-1) - 1 * getLuma(x+1, y-1) +
-      1 * getLuma(x-1, y+1) + 2 * getLuma(x, y+1) + 1 * getLuma(x+1, y+1);
-
-    const mag = Math.sqrt(gx * gx + gy * gy);
-    if (mag > 180) {
+    if (Math.sqrt(gx * gx + gy * gy) > 180) {
       edgeInconsistencies++;
     }
   }
@@ -226,30 +256,25 @@ function detectEdgeArtifacts(rawPixels, width, height) {
 }
 
 /**
- * Step 5: Copy-Move Clone Detector.
+ * Copy-Move clone detector over 8x8 blocks of a 128x128 RGB grid.
  */
 function detectCloneCopyMove(rgbBuffer) {
   const blocks = [];
   const size = 128;
   const blockSize = 8;
-  const totalBlocks = (size / blockSize) * (size / blockSize); 
+  const totalBlocks = (size / blockSize) * (size / blockSize);
 
   for (let by = 0; by < size; by += blockSize) {
     for (let bx = 0; bx < size; bx += blockSize) {
-      let sumR = 0, sumG = 0, sumB = 0;
-      let sumLuma = 0;
-      let sqSumLuma = 0;
+      let sumR = 0, sumG = 0, sumB = 0, sumLuma = 0, sqSumLuma = 0;
 
       for (let y = 0; y < blockSize; y++) {
         for (let x = 0; x < blockSize; x++) {
-          const px = bx + x;
-          const py = by + y;
-          const idx = (py * size + px) * 3;
+          const idx = ((by + y) * size + (bx + x)) * 3;
           const r = rgbBuffer[idx];
-          const g = rgbBuffer[idx+1];
-          const b = rgbBuffer[idx+2];
+          const g = rgbBuffer[idx + 1];
+          const b = rgbBuffer[idx + 2];
           const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-
           sumR += r;
           sumG += g;
           sumB += b;
@@ -258,19 +283,14 @@ function detectCloneCopyMove(rgbBuffer) {
         }
       }
 
-      const meanR = Math.round(sumR / 64);
-      const meanG = Math.round(sumG / 64);
-      const meanB = Math.round(sumB / 64);
       const meanL = sumLuma / 64;
-      const variance = (sqSumLuma / 64) - (meanL * meanL);
-
       blocks.push({
         x: bx,
         y: by,
-        r: meanR,
-        g: meanG,
-        b: meanB,
-        var: variance
+        r: Math.round(sumR / 64),
+        g: Math.round(sumG / 64),
+        b: Math.round(sumB / 64),
+        var: (sqSumLuma / 64) - (meanL * meanL)
       });
     }
   }
@@ -278,13 +298,11 @@ function detectCloneCopyMove(rgbBuffer) {
   let duplicateMatches = 0;
   for (let i = 0; i < totalBlocks; i++) {
     const b1 = blocks[i];
-    if (b1.var < 6) continue; 
-
+    if (b1.var < 6) continue;
     for (let j = i + 4; j < totalBlocks; j++) {
       const b2 = blocks[j];
-      const dist = Math.sqrt(Math.pow(b1.x - b2.x, 2) + Math.pow(b1.y - b2.y, 2));
+      const dist = Math.hypot(b1.x - b2.x, b1.y - b2.y);
       if (dist < 24) continue;
-
       if (b1.r === b2.r && b1.g === b2.g && b1.b === b2.b) {
         duplicateMatches++;
       }
@@ -298,52 +316,49 @@ function detectCloneCopyMove(rgbBuffer) {
 }
 
 /**
- * Step 6: Edge and Boundary Sharpness/Blur Scanner
+ * Deterministic edge & boundary sharpness/blur scanner.
  */
-function analyzeEdgeBoundaries(rawPixels, width, height) {
+function analyzeEdgeBoundaries(rawPixels, width, height, rng) {
   let blurryEdges = 0;
   let sharpEdges = 0;
   const samples = 1000;
+  if (width < 6 || height < 6) return 0;
 
   for (let i = 0; i < samples; i++) {
-    const x = Math.floor(Math.random() * (width - 4)) + 2;
-    const y = Math.floor(Math.random() * (height - 4)) + 2;
+    const x = Math.floor(rng() * (width - 4)) + 2;
+    const y = Math.floor(rng() * (height - 4)) + 2;
 
-    const getLuma = (px, py) => {
-      const idx = (py * width + px) * 4;
-      return 0.299 * rawPixels[idx] + 0.587 * rawPixels[idx + 1] + 0.114 * rawPixels[idx + 2];
-    };
+    const c = getLumaRGBA(rawPixels, width, x, y);
+    const right = getLumaRGBA(rawPixels, width, x + 1, y);
+    const diff = Math.abs(c - right);
+    const surroundingDiff = (
+      Math.abs(getLumaRGBA(rawPixels, width, x - 1, y) - c) +
+      Math.abs(right - getLumaRGBA(rawPixels, width, x + 2, y))
+    ) / 2;
 
-    const diff = Math.abs(getLuma(x, y) - getLuma(x+1, y));
-    const surroundingDiff = (Math.abs(getLuma(x-1, y) - getLuma(x, y)) + Math.abs(getLuma(x+1, y) - getLuma(x+2, y))) / 2;
-
-    if (diff > 120 && surroundingDiff < 15) {
-      sharpEdges++; 
-    } else if (diff > 30 && diff < 55 && surroundingDiff > 80) {
-      blurryEdges++; 
-    }
+    if (diff > 120 && surroundingDiff < 15) sharpEdges++;
+    else if (diff > 30 && diff < 55 && surroundingDiff > 80) blurryEdges++;
   }
 
-  const boundaryScore = Math.round(((sharpEdges + blurryEdges) / samples) * 100 * 12);
-  return Math.min(100, boundaryScore);
+  return Math.min(100, Math.round(((sharpEdges + blurryEdges) / samples) * 100 * 12));
 }
 
 /**
- * Step 4: PRNU Pixel Noise Mapping
+ * Deterministic block luminance noise variance mapping.
  */
-function analyzePRNUNoiseMap(rawPixels, width, height) {
+function analyzePRNUNoiseMap(rawPixels, width, height, rng) {
   const blocks = 16;
-  const blockSize = 64; 
+  const blockSize = 64;
+  if (width <= blockSize || height <= blockSize) {
+    return { score: 0, isPrnuInconsistent: false };
+  }
 
   const getBlockNoiseSd = (bx, by) => {
     let sum = 0, sqSum = 0;
     const count = blockSize * blockSize;
     for (let y = 0; y < blockSize; y++) {
       for (let x = 0; x < blockSize; x++) {
-        const px = bx + x;
-        const py = by + y;
-        const idx = (py * width + px) * 4;
-        const luma = 0.299 * rawPixels[idx] + 0.587 * rawPixels[idx+1] + 0.114 * rawPixels[idx+2];
+        const luma = getLumaRGBA(rawPixels, width, bx + x, by + y);
         sum += luma;
         sqSum += luma * luma;
       }
@@ -354,157 +369,168 @@ function analyzePRNUNoiseMap(rawPixels, width, height) {
 
   const blockSds = [];
   for (let i = 0; i < blocks; i++) {
-    const bx = Math.floor(Math.random() * (width - blockSize));
-    const by = Math.floor(Math.random() * (height - blockSize));
+    const bx = Math.floor(rng() * (width - blockSize));
+    const by = Math.floor(rng() * (height - blockSize));
     blockSds.push(getBlockNoiseSd(bx, by));
   }
 
   const meanSd = blockSds.reduce((a, b) => a + b, 0) / blocks;
   const sdVar = blockSds.reduce((a, b) => a + Math.pow(b - meanSd, 2), 0) / blocks;
+  const score = Math.min(100, Math.round(sdVar * 8));
 
-  const noiseInconsistencyScore = Math.min(100, Math.round(sdVar * 8));
-  return {
-    score: noiseInconsistencyScore,
-    isPrnuInconsistent: noiseInconsistencyScore > 48
-  };
+  return { score, isPrnuInconsistent: score > 48 };
 }
 
 /**
- * Computes Error Level Analysis (ELA) map.
+ * Deterministic 3x3 median filter residual scan.
  */
-async function generateEla(buffer) {
-  try {
-    const originalSharp = sharp(buffer);
-    const metadata = await originalSharp.metadata();
-    
-    let processWidth = metadata.width;
-    let processHeight = metadata.height;
-    if (metadata.width > 1200 || metadata.height > 1200) {
-      const resizeRatio = Math.min(1200 / metadata.width, 1200 / metadata.height);
-      processWidth = Math.round(metadata.width * resizeRatio);
-      processHeight = Math.round(metadata.height * resizeRatio);
-    }
+function analyzeMedianFilterBlurResiduals(rawPixels, width, height, rng) {
+  let blurryBlocksCount = 0;
+  const samples = 400;
+  if (width < 6 || height < 6) {
+    return { blurRatio: 0, isMedianBlurred: false };
+  }
 
+  for (let i = 0; i < samples; i++) {
+    const x = Math.floor(rng() * (width - 4)) + 1;
+    const y = Math.floor(rng() * (height - 4)) + 1;
+
+    const vals = [];
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        vals.push(getLumaRGBA(rawPixels, width, x + dx, y + dy));
+      }
+    }
+    vals.sort((a, b) => a - b);
+    const center = getLumaRGBA(rawPixels, width, x, y);
+    if (Math.abs(center - vals[4]) === 0) {
+      blurryBlocksCount++;
+    }
+  }
+
+  const blurRatio = blurryBlocksCount / samples;
+  return { blurRatio, isMedianBlurred: blurRatio > 0.18 };
+}
+
+/**
+ * Computes ELA map, anomaly heatmap, and multi-quality JPEG double-compression curve
+ * reusing a single resized source decode and JPEG-95 re-encode.
+ */
+async function generateElaHeatmapAndCompression(buffer, processWidth, processHeight) {
+  try {
     const resizedBuffer = await sharp(buffer)
       .resize(processWidth, processHeight)
       .toBuffer();
 
-    const jpeg95Buffer = await sharp(resizedBuffer)
-      .jpeg({ quality: 95 })
-      .toBuffer();
+    const [origRaw, jpeg95Buffer, jpeg80Buffer] = await Promise.all([
+      sharp(resizedBuffer).ensureAlpha().raw().toBuffer(),
+      sharp(resizedBuffer).jpeg({ quality: 95 }).toBuffer(),
+      sharp(resizedBuffer).jpeg({ quality: 80 }).toBuffer()
+    ]);
 
-    const origRaw = await sharp(resizedBuffer).ensureAlpha().raw().toBuffer();
-    const jpegRaw = await sharp(jpeg95Buffer).ensureAlpha().raw().toBuffer();
+    const [jpeg95Raw, jpeg80Raw] = await Promise.all([
+      sharp(jpeg95Buffer).ensureAlpha().raw().toBuffer(),
+      sharp(jpeg80Buffer).ensureAlpha().raw().toBuffer()
+    ]);
 
     const diffRaw = Buffer.alloc(origRaw.length);
-    const scale = 20; 
-    let totalDifference = 0;
+    const heatmapRaw = Buffer.alloc(origRaw.length);
+    const elaScale = 20;
+    const hmScale = 30;
+    let totalDiff95 = 0;
+    let totalDiff80 = 0;
     let maxDifference = 0;
-    
-    for (let i = 0; i < origRaw.length; i += 4) {
-      const rDiff = Math.abs(origRaw[i] - jpegRaw[i]);
-      const gDiff = Math.abs(origRaw[i + 1] - jpegRaw[i + 1]);
-      const bDiff = Math.abs(origRaw[i + 2] - jpegRaw[i + 2]);
 
+    for (let i = 0; i < origRaw.length; i += 4) {
+      const rDiff = Math.abs(origRaw[i] - jpeg95Raw[i]);
+      const gDiff = Math.abs(origRaw[i + 1] - jpeg95Raw[i + 1]);
+      const bDiff = Math.abs(origRaw[i + 2] - jpeg95Raw[i + 2]);
       const sumDiff = rDiff + gDiff + bDiff;
-      totalDifference += sumDiff;
+
+      totalDiff95 += sumDiff;
       if (sumDiff > maxDifference) maxDifference = sumDiff;
 
-      diffRaw[i] = Math.min(255, rDiff * scale);     
-      diffRaw[i + 1] = Math.min(255, gDiff * scale); 
-      diffRaw[i + 2] = Math.min(255, bDiff * scale); 
-      diffRaw[i + 3] = 255;                          
+      totalDiff80 +=
+        Math.abs(origRaw[i] - jpeg80Raw[i]) +
+        Math.abs(origRaw[i + 1] - jpeg80Raw[i + 1]) +
+        Math.abs(origRaw[i + 2] - jpeg80Raw[i + 2]);
+
+      diffRaw[i] = Math.min(255, rDiff * elaScale);
+      diffRaw[i + 1] = Math.min(255, gDiff * elaScale);
+      diffRaw[i + 2] = Math.min(255, bDiff * elaScale);
+      diffRaw[i + 3] = 255;
+      heatmapRaw[i + 3] = 255;
     }
 
-    const numPixels = processWidth * processHeight;
-    const avgDiff = totalDifference / (numPixels * 3);
-    
+    const numPixels = Math.max(1, processWidth * processHeight);
+    const avgDiff95 = totalDiff95 / (numPixels * 3);
+    const avgDiff80 = totalDiff80 / (numPixels * 3);
+
     let squaredDiffSum = 0;
     for (let i = 0; i < origRaw.length; i += 4) {
-      const rDiff = Math.abs(origRaw[i] - jpegRaw[i]);
-      const gDiff = Math.abs(origRaw[i + 1] - jpegRaw[i + 1]);
-      const bDiff = Math.abs(origRaw[i + 2] - jpegRaw[i + 2]);
-      const pixelAvg = (rDiff + gDiff + bDiff) / 3;
-      
-      squaredDiffSum += Math.pow(pixelAvg - avgDiff, 2);
+      const pixelAvg = (
+        Math.abs(origRaw[i] - jpeg95Raw[i]) +
+        Math.abs(origRaw[i + 1] - jpeg95Raw[i + 1]) +
+        Math.abs(origRaw[i + 2] - jpeg95Raw[i + 2])
+      ) / 3;
+      squaredDiffSum += Math.pow(pixelAvg - avgDiff95, 2);
     }
     const noiseSd = Math.sqrt(squaredDiffSum / numPixels);
-
-    const elaBuffer = await sharp(diffRaw, {
-      raw: { width: processWidth, height: processHeight, channels: 4 }
-    })
-      .jpeg()
-      .toBuffer();
-
-    return {
-      elaBase64: `data:image/jpeg;base64,${elaBuffer.toString('base64')}`,
-      elaMetrics: {
-        averagePixelDiff: Math.round(avgDiff * 100) / 100,
-        noiseSd: Math.round(noiseSd * 100) / 100,
-        maxPixelDiff: maxDifference,
-        width: processWidth,
-        height: processHeight
-      }
-    };
-  } catch (error) {
-    console.error('Error generating ELA map:', error);
-    return { elaBase64: null, elaMetrics: { error: error.message } };
-  }
-}
-
-/**
- * Step 10: Generate Anomaly Heatmap (Highlighting edits in bright Red/Yellow).
- */
-async function generateAnomalyHeatmap(buffer, processWidth, processHeight) {
-  try {
-    const resizedBuffer = await sharp(buffer)
-      .resize(processWidth, processHeight)
-      .toBuffer();
-
-    const jpeg95Buffer = await sharp(resizedBuffer)
-      .jpeg({ quality: 95 })
-      .toBuffer();
-
-    const origRaw = await sharp(resizedBuffer).ensureAlpha().raw().toBuffer();
-    const jpegRaw = await sharp(jpeg95Buffer).ensureAlpha().raw().toBuffer();
-
-    const heatmapRaw = Buffer.alloc(origRaw.length);
-    const scale = 30; 
 
     for (let y = 1; y < processHeight - 1; y++) {
       for (let x = 1; x < processWidth - 1; x++) {
         const i = (y * processWidth + x) * 4;
+        const elaVal = Math.min(255, (
+          (Math.abs(origRaw[i] - jpeg95Raw[i]) +
+            Math.abs(origRaw[i + 1] - jpeg95Raw[i + 1]) +
+            Math.abs(origRaw[i + 2] - jpeg95Raw[i + 2])) / 3
+        ) * hmScale);
 
-        const rDiff = Math.abs(origRaw[i] - jpegRaw[i]);
-        const gDiff = Math.abs(origRaw[i + 1] - jpegRaw[i + 1]);
-        const bDiff = Math.abs(origRaw[i + 2] - jpegRaw[i + 2]);
-        const elaVal = Math.min(255, ((rDiff + gDiff + bDiff) / 3) * scale);
+        const gx =
+          -1 * getLumaRGBA(origRaw, processWidth, x - 1, y - 1) + 1 * getLumaRGBA(origRaw, processWidth, x + 1, y - 1) -
+           2 * getLumaRGBA(origRaw, processWidth, x - 1, y)     + 2 * getLumaRGBA(origRaw, processWidth, x + 1, y) -
+           1 * getLumaRGBA(origRaw, processWidth, x - 1, y + 1) + 1 * getLumaRGBA(origRaw, processWidth, x + 1, y + 1);
+        const gy =
+          -1 * getLumaRGBA(origRaw, processWidth, x - 1, y - 1) - 2 * getLumaRGBA(origRaw, processWidth, x, y - 1) - 1 * getLumaRGBA(origRaw, processWidth, x + 1, y - 1) +
+           1 * getLumaRGBA(origRaw, processWidth, x - 1, y + 1) + 2 * getLumaRGBA(origRaw, processWidth, x, y + 1) + 1 * getLumaRGBA(origRaw, processWidth, x + 1, y + 1);
+        const edgeVal = Math.min(255, Math.sqrt(gx * gx + gy * gy));
 
-        const getLuma = (px, py) => {
-          const idx = (py * processWidth + px) * 4;
-          return 0.299 * origRaw[idx] + 0.587 * origRaw[idx + 1] + 0.114 * origRaw[idx + 2];
-        };
-        const gx = -1*getLuma(x-1,y-1) + 1*getLuma(x+1,y-1) - 2*getLuma(x-1,y) + 2*getLuma(x+1,y) - 1*getLuma(x-1,y+1) + 1*getLuma(x+1,y+1);
-        const gy = -1*getLuma(x-1,y-1) - 2*getLuma(x,y-1) - 1*getLuma(x+1,y-1) + 1*getLuma(x-1,y+1) + 2*getLuma(x,y+1) + 1*getLuma(x+1,y+1);
-        const edgeVal = Math.min(255, Math.sqrt(gx*gx + gy*gy));
-
-        heatmapRaw[i] = Math.min(255, elaVal * 1.5 + edgeVal * 0.8); 
-        heatmapRaw[i+1] = Math.min(255, edgeVal * 0.6);             
-        heatmapRaw[i+2] = Math.min(255, elaVal * 0.2);             
-        heatmapRaw[i+3] = 255;
+        heatmapRaw[i] = Math.min(255, elaVal * 1.5 + edgeVal * 0.8);
+        heatmapRaw[i + 1] = Math.min(255, edgeVal * 0.6);
+        heatmapRaw[i + 2] = Math.min(255, elaVal * 0.2);
       }
     }
 
-    const heatmapBuffer = await sharp(heatmapRaw, {
-      raw: { width: processWidth, height: processHeight, channels: 4 }
-    })
-    .jpeg()
-    .toBuffer();
+    const [elaBuffer, heatmapBuffer] = await Promise.all([
+      sharp(diffRaw, { raw: { width: processWidth, height: processHeight, channels: 4 } }).jpeg().toBuffer(),
+      sharp(heatmapRaw, { raw: { width: processWidth, height: processHeight, channels: 4 } }).jpeg().toBuffer()
+    ]);
 
-    return `data:image/jpeg;base64,${heatmapBuffer.toString('base64')}`;
-  } catch (err) {
-    console.error('Heatmap generator error:', err);
-    return null;
+    const ratio = avgDiff95 / Math.max(0.1, avgDiff80);
+    return {
+      elaResults: {
+        elaBase64: `data:image/jpeg;base64,${elaBuffer.toString('base64')}`,
+        elaMetrics: {
+          averagePixelDiff: Math.round(avgDiff95 * 100) / 100,
+          noiseSd: Math.round(noiseSd * 100) / 100,
+          maxPixelDiff: maxDifference,
+          width: processWidth,
+          height: processHeight
+        }
+      },
+      heatmapBase64: `data:image/jpeg;base64,${heatmapBuffer.toString('base64')}`,
+      doubleCompression: {
+        ratio: Math.round(ratio * 1000) / 1000,
+        isDoubleCompressed: ratio > 0.62
+      }
+    };
+  } catch (error) {
+    console.error('[ImageDetector] Error generating ELA/heatmap:', error.message);
+    return {
+      elaResults: { elaBase64: null, elaMetrics: { error: error.message } },
+      heatmapBase64: null,
+      doubleCompression: { ratio: 0, isDoubleCompressed: false }
+    };
   }
 }
 
@@ -513,8 +539,7 @@ async function generateAnomalyHeatmap(buffer, processWidth, processHeight) {
  */
 function extractQuantizationTables(buffer) {
   const tables = [];
-  if (buffer.length < 4) return tables;
-  if (buffer[0] !== 0xFF || buffer[1] !== 0xD8) return tables;
+  if (buffer.length < 4 || buffer[0] !== 0xFF || buffer[1] !== 0xD8) return tables;
 
   let offset = 2;
   while (offset < buffer.length - 4) {
@@ -523,49 +548,41 @@ function extractQuantizationTables(buffer) {
       if (marker === 0xD9 || marker === 0xDA) break;
 
       if (marker === 0xDB) {
-        try {
-          const length = buffer.readUInt16BE(offset + 2);
-          let segmentOffset = offset + 4;
-          const segmentEnd = offset + 2 + length;
+        const length = buffer.readUInt16BE(offset + 2);
+        if (length < 2 || offset + 2 + length > buffer.length) break;
+        let segmentOffset = offset + 4;
+        const segmentEnd = offset + 2 + length;
 
-          while (segmentOffset < segmentEnd && segmentOffset < buffer.length) {
-            const info = buffer[segmentOffset];
-            const tableId = info & 0x0F;
-            const precision = (info >> 4) & 0x0F; 
-            const tableSize = precision === 0 ? 64 : 128;
+        while (segmentOffset < segmentEnd) {
+          const info = buffer[segmentOffset];
+          const tableId = info & 0x0F;
+          const precision = (info >> 4) & 0x0F;
+          const tableSize = precision === 0 ? 64 : 128;
 
-            if (segmentOffset + 1 + tableSize <= buffer.length) {
-              const tableData = [];
-              const rawTable = buffer.slice(segmentOffset + 1, segmentOffset + 1 + tableSize);
-              for (let i = 0; i < 64; i++) {
-                tableData.push(precision === 0 ? rawTable[i] : rawTable.readUInt16BE(i * 2));
-              }
-              tables.push({
-                id: tableId,
-                type: tableId === 0 ? 'Luminance' : 'Chrominance',
-                precision: precision === 0 ? '8-bit' : '16-bit',
-                matrix: tableData
-              });
-              segmentOffset += 1 + tableSize;
-            } else {
-              break;
+          if (segmentOffset + 1 + tableSize <= segmentEnd) {
+            const tableData = [];
+            const rawTable = buffer.subarray(segmentOffset + 1, segmentOffset + 1 + tableSize);
+            for (let i = 0; i < 64; i++) {
+              tableData.push(precision === 0 ? rawTable[i] : rawTable.readUInt16BE(i * 2));
             }
+            tables.push({
+              id: tableId,
+              type: tableId === 0 ? 'Luminance' : 'Chrominance',
+              precision: precision === 0 ? '8-bit' : '16-bit',
+              matrix: tableData
+            });
+            segmentOffset += 1 + tableSize;
+          } else {
+            break;
           }
-          offset += 2 + length;
-        } catch (err) {
-          offset += 2;
         }
+        offset += 2 + length;
+      } else if (marker >= 0xD0 && marker <= 0xD7) {
+        offset += 2;
       } else {
-        if (marker >= 0xD0 && marker <= 0xD7) {
-          offset += 2;
-        } else {
-          try {
-            const length = buffer.readUInt16BE(offset + 2);
-            offset += 2 + length;
-          } catch (e) {
-            offset += 2;
-          }
-        }
+        const length = buffer.readUInt16BE(offset + 2);
+        if (length < 2) break;
+        offset += 2 + length;
       }
     } else {
       offset++;
@@ -575,134 +592,49 @@ function extractQuantizationTables(buffer) {
 }
 
 /**
- * Advanced Forensic: Multi-Quality ELA Curve (Double JPEG Compression Analyzer).
- */
-async function analyzeDoubleCompressionCurve(buffer, processWidth, processHeight) {
-  try {
-    const resizedBuffer = await sharp(buffer)
-      .resize(processWidth, processHeight)
-      .toBuffer();
-    
-    const getElaDiff = async (quality) => {
-      const qBuffer = await sharp(resizedBuffer).jpeg({ quality }).toBuffer();
-      const origRaw = await sharp(resizedBuffer).ensureAlpha().raw().toBuffer();
-      const qRaw = await sharp(qBuffer).ensureAlpha().raw().toBuffer();
-      let diff = 0;
-      for (let i = 0; i < origRaw.length; i += 4) {
-        diff += Math.abs(origRaw[i] - qRaw[i]) + Math.abs(origRaw[i+1] - qRaw[i+1]) + Math.abs(origRaw[i+2] - qRaw[i+2]);
-      }
-      return diff / (processWidth * processHeight * 3);
-    };
-
-    const diff80 = await getElaDiff(80);
-    const diff95 = await getElaDiff(95);
-
-    const ratio = diff95 / Math.max(0.1, diff80);
-    const isDoubleCompressed = ratio > 0.62; 
-    
-    return {
-      ratio,
-      isDoubleCompressed
-    };
-  } catch (err) {
-    return { ratio: 0, isDoubleCompressed: false };
-  }
-}
-
-/**
- * Advanced Forensic: Median Filter Blur Residual Scan.
- */
-function analyzeMedianFilterBlurResiduals(rawPixels, width, height) {
-  let blurryBlocksCount = 0;
-  const samples = 400;
-
-  for (let i = 0; i < samples; i++) {
-    const x = Math.floor(Math.random() * (width - 4)) + 1;
-    const y = Math.floor(Math.random() * (height - 4)) + 1;
-
-    const getPixelLuma = (px, py) => {
-      const idx = (py * width + px) * 4;
-      return 0.299 * rawPixels[idx] + 0.587 * rawPixels[idx+1] + 0.114 * rawPixels[idx+2];
-    };
-
-    const vals = [];
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        vals.push(getPixelLuma(x + dx, y + dy));
-      }
-    }
-    vals.sort((a, b) => a - b);
-    const median = vals[4];
-    const center = getPixelLuma(x, y);
-
-    const residual = Math.abs(center - median);
-    if (residual === 0) {
-      blurryBlocksCount++;
-    }
-  }
-
-  return {
-    blurRatio: blurryBlocksCount / samples,
-    isMedianBlurred: (blurryBlocksCount / samples) > 0.18
-  };
-}
-
-/**
- * Main Image AI & Edit Detection Engine (10-Step Pipeline).
+ * Main Image AI & Edit Detection Engine (10-Step Deterministic Pipeline).
  */
 export async function analyzeImage(buffer, originalName = '') {
   const metadata = await sharp(buffer).metadata();
-  
+
   let exif = null;
   try {
     exif = await exifr.parse(buffer);
   } catch (err) {
-    console.log('No EXIF retrieved: ', err.message);
+    console.log('[ImageDetector] No EXIF retrieved:', err.message);
   }
+
   const pngChunks = parsePngChunks(buffer);
+  const pngPromptScan = scanPngPromptChunks(pngChunks);
   const provenanceInfo = scanProvenanceSignatures(buffer);
   const editSignatures = scanEditingSignatures(exif, buffer);
 
-  let processWidth = metadata.width;
-  let processHeight = metadata.height;
-  if (metadata.width > 1200 || metadata.height > 1200) {
-    const resizeRatio = Math.min(1200 / metadata.width, 1200 / metadata.height);
-    processWidth = Math.round(metadata.width * resizeRatio);
-    processHeight = Math.round(metadata.height * resizeRatio);
+  let processWidth = metadata.width || 1;
+  let processHeight = metadata.height || 1;
+  if (processWidth > 1200 || processHeight > 1200) {
+    const resizeRatio = Math.min(1200 / processWidth, 1200 / processHeight);
+    processWidth = Math.max(1, Math.round(processWidth * resizeRatio));
+    processHeight = Math.max(1, Math.round(processHeight * resizeRatio));
   }
 
-  const normalizedLuma = await sharp(buffer)
-    .resize(32, 32, { fit: 'fill' })
-    .grayscale()
-    .raw()
-    .toBuffer();
+  const [normalizedLuma, normalizedSobelPixels, rgb128Pixels, elaBundle] = await Promise.all([
+    sharp(buffer).resize(32, 32, { fit: 'fill' }).grayscale().raw().toBuffer(),
+    sharp(buffer).resize(256, 256, { fit: 'fill' }).ensureAlpha().raw().toBuffer(),
+    sharp(buffer).resize(128, 128, { fit: 'fill', kernel: 'nearest' }).removeAlpha().raw().toBuffer(),
+    generateElaHeatmapAndCompression(buffer, processWidth, processHeight)
+  ]);
 
-  const normalizedSobelPixels = await sharp(buffer)
-    .resize(256, 256, { fit: 'fill' })
-    .ensureAlpha()
-    .raw()
-    .toBuffer();
+  const { elaResults, heatmapBase64, doubleCompression } = elaBundle;
 
-  const rgb128Pixels = await sharp(buffer)
-    .resize(128, 128, { fit: 'fill', kernel: 'nearest' }) // Force nearest neighbor to preserve color frequencies
-    .removeAlpha()
-    .raw()
-    .toBuffer();
-
-  // --- UPGRADED FLAWLESS SCREENSHOT / DIGITAL GRAPHIC DETECTOR ---
-  // 1. Color Frequency Flatness check (captures flat backgrounds, menu panels, vector designs)
-  // We exclude extreme darks (shadows <16) and extreme brights (highlights >240) to prevent silhouette photos from false triggering.
+  // Color frequency flatness check (excludes extreme shadows/highlights).
+  // Never auto-bypass solely based on filename to avoid trivial renaming evasion.
   const freqMap = new Map();
-  const totalPixels = 128 * 128; // 16384
+  const totalPixels = 128 * 128;
   for (let i = 0; i < rgb128Pixels.length; i += 3) {
     const r = rgb128Pixels[i];
-    const g = rgb128Pixels[i+1];
-    const b = rgb128Pixels[i+2];
-
-    if ((r < 16 && g < 16 && b < 16) || (r > 240 && g > 240 && b > 240)) {
-      continue;
-    }
-
+    const g = rgb128Pixels[i + 1];
+    const b = rgb128Pixels[i + 2];
+    if ((r < 16 && g < 16 && b < 16) || (r > 240 && g > 240 && b > 240)) continue;
     const key = (r << 16) | (g << 8) | b;
     freqMap.set(key, (freqMap.get(key) || 0) + 1);
   }
@@ -714,21 +646,18 @@ export async function analyzeImage(buffer, originalName = '') {
   }
   const top5Ratio = top5Sum / totalPixels;
 
-  // 2. Filename trigger
   const fnLower = String(originalName || '').toLowerCase();
-  const filenameHint = fnLower.includes('screenshot') || fnLower.includes('screen_shot') || fnLower.includes('screen-shot') || fnLower.includes('capture');
+  const hasScreenshotFilename = /(?:screenshot|screen[_-]shot|capture)/.test(fnLower);
+  const isScreenshot = top5Ratio > 0.05 && pngPromptScan.aiChunkScore === 0;
 
-  // A photographic asset never has a top-5 midtone color concentration > 5.0%.
-  // Screenshots easily exceed 8% to 60%.
-  const isScreenshot = top5Ratio > 0.05 || filenameHint;
-
-  const prnuMap = analyzePRNUNoiseMap(normalizedSobelPixels, 256, 256);
-  const freqResults = analyzeFrequencyFrequencies(normalizedLuma);
+  // Deterministic seed derived from image dimensions & constant salt
+  const baseSeed = ((metadata.width || 0) * 73856093) ^ ((metadata.height || 0) * 19349663) ^ 0x5F3759DF;
+  const prnuMap = analyzePRNUNoiseMap(normalizedSobelPixels, 256, 256, createSeededRng(baseSeed + 1));
+  const freqResults = analyzeFrequencySpectrum(normalizedLuma);
   const cloneResults = detectCloneCopyMove(rgb128Pixels);
-  const edgeScore = detectEdgeArtifacts(normalizedSobelPixels, 256, 256);
-  const boundarySharpnessScore = analyzeEdgeBoundaries(normalizedSobelPixels, 256, 256);
-  const medianResiduals = analyzeMedianFilterBlurResiduals(normalizedSobelPixels, 256, 256);
-  const doubleCompression = await analyzeDoubleCompressionCurve(buffer, processWidth, processHeight);
+  const edgeScore = detectEdgeArtifacts(normalizedSobelPixels, 256, 256, createSeededRng(baseSeed + 2));
+  const boundarySharpnessScore = analyzeEdgeBoundaries(normalizedSobelPixels, 256, 256, createSeededRng(baseSeed + 3));
+  const medianResiduals = analyzeMedianFilterBlurResiduals(normalizedSobelPixels, 256, 256, createSeededRng(baseSeed + 4));
 
   let leftLightSum = 0, rightLightSum = 0;
   for (let x = 0; x < 32; x++) {
@@ -740,41 +669,34 @@ export async function analyzeImage(buffer, originalName = '') {
   }
   const lightingInconsistency = Math.min(100, Math.round(Math.abs(leftLightSum - rightLightSum) / 250));
 
+  // Compare horizontal neighbors strictly within each row (128 * 127 = 16,256 pairs)
   let gradientMismatches = 0;
-  for (let i = 0; i < rgb128Pixels.length - 6; i += 3) {
-    const rGrad = Math.abs(rgb128Pixels[i] - rgb128Pixels[i+3]);
-    const gGrad = Math.abs(rgb128Pixels[i+1] - rgb128Pixels[i+4]);
-    if (Math.abs(rGrad - gGrad) > 65) {
-      gradientMismatches++;
+  for (let y = 0; y < 128; y++) {
+    for (let x = 0; x < 127; x++) {
+      const i = (y * 128 + x) * 3;
+      const rGrad = Math.abs(rgb128Pixels[i] - rgb128Pixels[i + 3]);
+      const gGrad = Math.abs(rgb128Pixels[i + 1] - rgb128Pixels[i + 4]);
+      if (Math.abs(rGrad - gGrad) > 65) gradientMismatches++;
     }
   }
-  const colorGradientAnomalyScore = Math.min(100, Math.round((gradientMismatches / 5461) * 100 * 20));
+  const colorGradientAnomalyScore = Math.min(100, Math.round((gradientMismatches / (128 * 127)) * 100 * 20));
 
   const quantizationTables = extractQuantizationTables(buffer);
-  const elaResults = await generateEla(buffer);
 
   let finalProbability = 10;
   let verdict = 'Likely Human / Camera Photo';
-  const stepVerifications = [];
   let isUniformSmoothingFlag = false;
 
   if (elaResults.elaMetrics && !elaResults.elaMetrics.error) {
     const avgDiff = elaResults.elaMetrics.averagePixelDiff;
     const sd = elaResults.elaMetrics.noiseSd;
-    if (avgDiff < 0.9 && sd < 0.65) {
-      isUniformSmoothingFlag = true;
-    }
+    if (avgDiff < 0.9 && sd < 0.65) isUniformSmoothingFlag = true;
   }
 
   let hasLosslessDenoisingSignature = false;
-  if (quantizationTables.length > 0) {
-    const lumTable = quantizationTables[0].matrix;
-    if (lumTable && lumTable.length === 64) {
-      const sumVals = lumTable.reduce((a, b) => a + b, 0);
-      if (sumVals < 220 && isUniformSmoothingFlag) {
-        hasLosslessDenoisingSignature = true;
-      }
-    }
+  if (quantizationTables.length > 0 && quantizationTables[0].matrix?.length === 64) {
+    const sumVals = quantizationTables[0].matrix.reduce((a, b) => a + b, 0);
+    if (sumVals < 220 && isUniformSmoothingFlag) hasLosslessDenoisingSignature = true;
   }
 
   if (isScreenshot) {
@@ -782,56 +704,38 @@ export async function analyzeImage(buffer, originalName = '') {
     verdict = 'Digital Graphic / Web Screenshot';
   } else {
     let rawWeightedScore = 0;
-    
+
+    if (pngPromptScan.aiChunkScore > 0) {
+      rawWeightedScore += pngPromptScan.aiChunkScore;
+    }
+
     if (elaResults.elaMetrics && !elaResults.elaMetrics.error) {
       const avgDiff = elaResults.elaMetrics.averagePixelDiff;
       const sd = elaResults.elaMetrics.noiseSd;
-      if (avgDiff < 0.9 && sd < 0.65) {
-        rawWeightedScore += 50; 
-      } else if (avgDiff > 7.5 || sd > 3.8) {
-        rawWeightedScore += 45; 
-      }
+      if (avgDiff < 0.9 && sd < 0.65) rawWeightedScore += 50;
+      else if (avgDiff > 7.5 || sd > 3.8) rawWeightedScore += 45;
     }
 
-    if (editSignatures.editScore > 0) {
-      rawWeightedScore += 55;
-    }
-
-    if (prnuMap.isPrnuInconsistent) {
-      rawWeightedScore += 35;
-    }
-
-    if (cloneResults.isCloneDetected) {
-      rawWeightedScore += 45;
-      stepVerifications.push({
-        step: 5,
-        title: 'Clone Blending Check',
-        status: 'Triggered',
-        desc: `Copy-Move duplicate patches found (${cloneResults.duplicateMatches} matches).`
-      });
-    }
-
-    if (boundarySharpnessScore > 50) {
-      rawWeightedScore += 30;
-    }
-
-    if (lightingInconsistency > 45) {
-      rawWeightedScore += 20;
-    }
-    if (colorGradientAnomalyScore > 40) {
-      rawWeightedScore += 25;
-    }
-    if (doubleCompression.isDoubleCompressed) {
-      rawWeightedScore += 35;
-    }
-    if (medianResiduals.isMedianBlurred) {
-      rawWeightedScore += 25;
-    }
+    if (editSignatures.editScore > 0) rawWeightedScore += 55;
+    if (prnuMap.isPrnuInconsistent) rawWeightedScore += 35;
+    if (cloneResults.isCloneDetected) rawWeightedScore += 45;
+    if (boundarySharpnessScore > 50) rawWeightedScore += 30;
+    if (lightingInconsistency > 45) rawWeightedScore += 20;
+    if (colorGradientAnomalyScore > 40) rawWeightedScore += 25;
+    if (doubleCompression.isDoubleCompressed) rawWeightedScore += 35;
+    if (medianResiduals.isMedianBlurred) rawWeightedScore += 25;
 
     finalProbability = Math.round(Math.min(99, Math.max(5, rawWeightedScore)));
-    
+
     if (finalProbability > 72) {
-      if (editSignatures.editScore > 0 || cloneResults.isCloneDetected || colorGradientAnomalyScore > 45 || doubleCompression.isDoubleCompressed) {
+      if (pngPromptScan.aiChunkScore > 0 || provenanceInfo.hasSynthId) {
+        verdict = 'Likely AI-Generated';
+      } else if (
+        editSignatures.editScore > 0 ||
+        cloneResults.isCloneDetected ||
+        colorGradientAnomalyScore > 45 ||
+        doubleCompression.isDoubleCompressed
+      ) {
         verdict = 'Likely Software Modified / Spliced';
       } else {
         verdict = 'Likely AI-Generated';
@@ -841,86 +745,102 @@ export async function analyzeImage(buffer, originalName = '') {
     }
   }
 
-  // --- CONFLICT & CONFUSION INTERPRETATION SCANS ---
   const confusions = [];
-
   if (isScreenshot) {
     confusions.push({
       metric: 'Digital Interface vs Camera Shot',
-      conflict: 'Flat background surfaces and text borders match digital UI vectors rather than natural light scattering.',
-      resolution: 'Screenshot detection active. AI photographic analysis is bypassed to prevent false-positive indicators.'
+      conflict: 'High concentration of flat midtone colors matches digital UI/vector surfaces rather than natural lighting.',
+      resolution: 'Digital graphic classification active; photographic noise heuristics are muted to avoid false positives.'
     });
   } else {
     if (elaResults.elaMetrics?.averagePixelDiff > 7.5 && editSignatures.editScore === 0) {
       confusions.push({
         metric: 'Splicing vs Metadata Cleanliness',
-        conflict: 'High error level (ELA) boundaries show localized pixel changes, but the EXIF header has no software signature.',
-        resolution: 'The image was tampered with using an editor that strips EXIF data (e.g. online web tools or social media apps).'
+        conflict: 'High error level (ELA) boundaries suggest localized changes, while EXIF lacks an editor tag.',
+        resolution: 'The image may have been edited or re-saved by a tool or platform that strips EXIF headers.'
       });
     }
-
     if (isUniformSmoothingFlag && editSignatures.editScore === 0 && !hasLosslessDenoisingSignature) {
       confusions.push({
-        metric: 'Autoencoder Smoothing vs Empty Metadata',
-        conflict: 'The pixel grid is mathematically smooth (lacks natural camera noise), but there are no generative AI tags.',
-        resolution: 'The asset is likely AI-generated but was re-saved or compressed, stripping the creator headers.'
+        metric: 'Uniform Smoothing vs Empty Metadata',
+        conflict: 'The pixel grid is unusually smooth with no generative software headers.',
+        resolution: 'The asset may be AI-generated or heavily denoised and re-saved without creator tags.'
       });
     }
-
     if (prnuMap.isPrnuInconsistent && elaResults.elaMetrics?.averagePixelDiff < 1.5) {
       confusions.push({
         metric: 'Noise Mismatch vs High JPEG Quality',
-        conflict: 'PRNU noise maps show inconsistent grain boundaries, but ELA difference is low.',
-        resolution: 'The image has cloned/pasted sections, but it was re-saved at 98-100% quality, making ELA compression difference very faint. PRNU noise mapping isolated the splice.'
+        conflict: 'Block noise variance is inconsistent even though overall ELA difference is low.',
+        resolution: 'High-quality re-encoding can mask ELA differences while preserving localized noise mismatches.'
       });
     }
-
     if (lightingInconsistency > 45 && edgeScore < 30) {
       confusions.push({
-        metric: 'Lighting Geometry vs Blended Boundaries',
-        conflict: 'Luminance distribution is globally asymmetrical (conflicting light source angles), but edges are smooth.',
-        resolution: 'Advanced clone blending or face-swapping was used to feather the borders, but the global light direction remains mathematically mismatched.'
+        metric: 'Lighting Geometry vs Smooth Boundaries',
+        conflict: 'Global luminance is asymmetrical while sampled edge gradients remain smooth.',
+        resolution: 'Directional natural light or feathered compositing can both cause asymmetrical luminance.'
       });
     }
-
     if (doubleCompression.isDoubleCompressed && editSignatures.editScore === 0) {
       confusions.push({
         metric: 'Double Compression vs No Editor Header',
-        conflict: 'Multi-quality ELA analysis confirms double JPEG compression signatures (the image has been re-saved), but EXIF is clean.',
-        resolution: 'The file was opened, edited, and resaved using a process that discarded original software metadata headers.'
+        conflict: 'Multi-quality ELA ratio suggests JPEG re-compression without EXIF software tags.',
+        resolution: 'Re-uploading or editing via tools that strip metadata produces double compression signatures.'
       });
     }
   }
 
-  const heatmapBase64 = await generateAnomalyHeatmap(buffer, processWidth, processHeight);
+  const allTraces = [
+    ...pngPromptScan.traces,
+    ...editSignatures.traces,
+    ...provenanceInfo.provenanceTraces
+  ];
 
   const detailedStepStates = [
-    { step: 1, label: 'Image Decode aur Input', status: 'Completed' },
-    { step: 2, label: 'Digital Signature (EXIF) Scan', status: editSignatures.traces.length > 0 ? 'Editor Found' : (provenanceInfo.provenanceTraces.length > 0 ? 'Verified' : 'Clean') },
+    { step: 1, label: 'Image Decode and Input', status: 'Completed' },
+    {
+      step: 2,
+      label: 'Digital Signature (EXIF & PNG Chunks) Scan',
+      status: pngPromptScan.traces.length > 0
+        ? 'AI Prompt Found'
+        : (editSignatures.traces.length > 0 ? 'Editor Found' : (provenanceInfo.provenanceTraces.length > 0 ? 'Marker Found' : 'Clean'))
+    },
     { step: 3, label: 'Error Level Analysis (ELA)', status: elaResults.elaMetrics?.averagePixelDiff > 7.5 ? 'Anomalous' : 'Completed' },
-    { step: 4, label: 'Pixel Noise (PRNU) Mapping', status: prnuMap.isPrnuInconsistent ? 'Inconsistent' : 'Uniform' },
+    { step: 4, label: 'Pixel Noise Variance Mapping', status: prnuMap.isPrnuInconsistent ? 'Inconsistent' : 'Uniform' },
     { step: 5, label: 'Clone Blending Check (Copy-Move)', status: cloneResults.isCloneDetected ? 'Clone Found' : 'Clean' },
-    { step: 6, label: 'Edge aur Boundary Analysis', status: boundarySharpnessScore > 50 ? 'Spliced Edge' : 'Completed' },
-    { step: 7, label: 'Lighting aur Shadow Consistency', status: lightingInconsistency > 45 ? 'Inconsistent' : 'Symmetric' },
+    { step: 6, label: 'Edge and Boundary Analysis', status: boundarySharpnessScore > 50 ? 'Spliced Edge' : 'Completed' },
+    { step: 7, label: 'Lighting and Shadow Consistency', status: lightingInconsistency > 45 ? 'Inconsistent' : 'Symmetric' },
     { step: 8, label: 'Color Gradient Filter', status: colorGradientAnomalyScore > 40 ? 'Anomaly Found' : 'Completed' },
-    { step: 9, label: 'Probability Scoring (Deep Learning)', status: 'Completed' },
-    { step: 10, label: 'Visual Heatmap Output', status: 'Generated' }
+    { step: 9, label: 'Probability Scoring (Heuristic Fusion)', status: 'Completed' },
+    { step: 10, label: 'Visual Heatmap Output', status: heatmapBase64 ? 'Generated' : 'Unavailable' }
   ];
 
   return {
     aiProbability: finalProbability,
-    confidence: Math.min(98, Math.max(50, Math.round(85 + (metadata.width > 800 ? 5 : 0)))),
+    confidence: Math.min(98, Math.max(50, Math.round(85 + ((metadata.width || 0) > 800 ? 5 : 0)))),
     verdict,
     imageInfo: {
       format: metadata.format,
       width: metadata.width,
       height: metadata.height,
       space: metadata.space,
-      isScreenshot
+      isScreenshot,
+      hasScreenshotFilename
     },
     metadataAnalysis: {
-      tracesFound: [...editSignatures.traces, ...provenanceInfo.provenanceTraces],
+      tracesFound: allTraces,
+      provenanceSignatures: provenanceInfo.provenanceTraces,
+      rawChunksParsed: pngChunks.length,
       quantizationTables
+    },
+    rawMetadata: {
+      format: metadata.format ?? null,
+      width: metadata.width ?? null,
+      height: metadata.height ?? null,
+      space: metadata.space ?? null,
+      channels: metadata.channels ?? null,
+      exif: exif || null,
+      pngChunks
     },
     frequencyAnalysis: {
       score: isScreenshot ? 0 : freqResults.frequencyAnomalyScore,
@@ -940,8 +860,4 @@ export async function analyzeImage(buffer, originalName = '') {
     ela: elaResults,
     heatmap: heatmapBase64
   };
-}
-
-function hasLossworkFlagPush(arr, item) {
-  if (arr) arr.push(item);
 }

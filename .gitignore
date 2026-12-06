@@ -6,21 +6,32 @@ frontend/node_modules/
 # Frontend builds
 frontend/dist/
 
-# Local databases and SQLite cache files
+# Local databases, SQLite cache files, and generated report outputs
 backend/data/*.db
 backend/data/*.sqlite
 backend/data/*.sqlite3
 backend/data/*.db-journal
 backend/data/*.db-wal
 backend/data/*.db-shm
+backend/data/outputs/
 
-# Env and keys secrets
+# Env and key secrets (never commit local secrets or generated key stores)
 .env
+.env.*
 backend/.env
+backend/.env.*
 frontend/.env
+frontend/.env.*
+!.env.example
+!.env.template
+!backend/.env.example
+!frontend/.env.example
 *.key
 *.pem
-backend/config/secure_store.json
+config/store.key
+config/secure_store.json
+**/config/store.key
+**/config/secure_store.json
 
 # IDEs & System files
 .DS_Store
@@ -29,13 +40,3 @@ Thumbs.db
 .vscode/
 .gemini/
 *.log
-
-# Credential hygiene: never commit local secrets or generated key stores.
-.env
-.env.*
-!.env.example
-!.env.template
-config/store.key
-config/secure_store.json
-**/config/store.key
-**/config/secure_store.json
