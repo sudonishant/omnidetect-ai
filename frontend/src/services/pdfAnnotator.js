@@ -12,53 +12,65 @@ import { PDFDocument, rgb } from 'pdf-lib';
 export function getHighlightColor(probability) {
   if (probability > 90) {
     return { color: rgb(0, 1, 1), opacity: 0.3, label: 'cyan' };       // Cyan — very high
-  } else if (probability > 70) {
-    return { color: rgb(1, 0.65, 0), opacity: 0.25, label: 'orange' };  // Orange — high
-  } else {
-    return { color: rgb(1, 1, 0), opacity: 0.2, label: 'yellow' };      // Yellow — moderate
   }
+  if (probability > 70) {
+    return { color: rgb(1, 0.65, 0), opacity: 0.25, label: 'orange' }; // Orange — high
+  }
+  return { color: rgb(1, 1, 0), opacity: 0.2, label: 'yellow' };       // Yellow — moderate
 }
 
 /**
  * Create a highlighted version of the uploaded PDF with colored rectangles
- * drawn over flagged text blocks.
- * @param {Buffer|Uint8Array} originalPdfBuffer - The original PDF file buffer
- * @param {Array} scoredBlocks - Array of blocks with aiProbability and optional bbox
- * @param {object} [options={}] - Options like threshold
- * @returns {Promise<Uint8Array>} - The highlighted PDF bytes
+ * drawn over flagged text blocks containing PDF bounding boxes.
+ * @param {Buffer|Uint8Array|ArrayBuffer} originalPdfBuffer
+ * @param {Array} scoredBlocks
+ * @param {object} [options={}]
+ * @returns {Promise<Uint8Array>}
  */
 export async function createHighlightedPdf(originalPdfBuffer, scoredBlocks, options = {}) {
   const { threshold = 50 } = options;
 
-  try {
-    const pdfDoc = await PDFDocument.load(originalPdfBuffer, {
-      ignoreEncryption: true
-    });
+  const pdfDoc = await PDFDocument.load(originalPdfBuffer, {
+    ignoreEncryption: true
+  });
 
-    const pages = pdfDoc.getPages();
-    let highlightsDrawn = 0;
+  const pages = pdfDoc.getPages();
+  let highlightsDrawn = 0;
 
-    for (const block of scoredBlocks) {
-      // Skip excluded blocks and those below threshold
-      if (block.exclude) continue;
-      if (block.aiProbability === null || block.aiProbability === undefined) continue;
-      if (block.aiProbability < threshold) continue;
+  for (const block of scoredBlocks || []) {
+    if (block.exclude) continue;
+    if (block.aiProbability === null || block.aiProbability === undefined) continue;
+    if (block.aiProbability < threshold) continue;
 
-      // Skip blocks without bounding box coordinates
-      if (!block.bbox || block.bbox.x0 === undefined) continue;
+    const boxes = Array.isArray(block.bboxes) && block.bboxes.length > 0
+      ? block.bboxes
+      : (block.bbox ? [block.bbox] : []);
 
-      const pageIndex = (block.pageNumber || 1) - 1; // Convert to 0-indexed
-      if (pageIndex < 0 || pageIndex >= pages.length) continue;
+    if (boxes.length === 0) continue;
 
-      const page = pages[pageIndex];
-      const { color, opacity } = getHighlightColor(block.aiProbability);
+    const pageIndex = (block.pageNumber || 1) - 1;
+    if (pageIndex < 0 || pageIndex >= pages.length) continue;
 
-      const x = block.bbox.x0;
-      const y = block.bbox.y0;
-      const width = block.bbox.x1 - block.bbox.x0;
-      const height = block.bbox.y1 - block.bbox.y0;
+    const page = pages[pageIndex];
+    const { width: pageW, height: pageH } = page.getSize();
+    const { color, opacity } = getHighlightColor(block.aiProbability);
 
-      // Draw semi-transparent rectangle over the flagged area
+    for (const bbox of boxes) {
+      if (
+        bbox.x0 === undefined || bbox.y0 === undefined ||
+        bbox.x1 === undefined || bbox.y1 === undefined
+      ) {
+        continue;
+      }
+
+      const pad = 2;
+      const x = Math.max(0, bbox.x0 - pad);
+      const y = Math.max(0, bbox.y0 - pad);
+      const width = Math.min(pageW - x, (bbox.x1 - bbox.x0) + pad * 2);
+      const height = Math.min(pageH - y, (bbox.y1 - bbox.y0) + pad * 2);
+
+      if (width <= 0 || height <= 0) continue;
+
       page.drawRectangle({
         x,
         y,
@@ -68,17 +80,10 @@ export async function createHighlightedPdf(originalPdfBuffer, scoredBlocks, opti
         opacity,
         borderWidth: 0
       });
-
       highlightsDrawn++;
     }
-
-    console.log(`[PDFAnnotator] Drew ${highlightsDrawn} highlights on ${pages.length} pages.`);
-
-    const pdfBytes = await pdfDoc.save();
-    return pdfBytes;
-
-  } catch (err) {
-    console.error(`[PDFAnnotator] Error creating highlighted PDF: ${err.message}`);
-    throw err;
   }
+
+  console.log(`[PDFAnnotator] Drew ${highlightsDrawn} highlight(s) across ${pages.length} page(s).`);
+  return await pdfDoc.save();
 }

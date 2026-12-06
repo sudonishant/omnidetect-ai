@@ -1,16 +1,28 @@
-# React + Vite
+# OmniDetect AI — Frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+React 19 + Vite frontend for the OmniDetect AI forensic analysis suite.
 
-Currently, two official plugins are available:
+This directory is intentionally **self-contained** so it can be deployed directly on Vercel (with Root Directory set to `frontend`) without requiring files outside `frontend/`.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Modes
 
-## React Compiler
+- **Proxied Mode**: When `VITE_BACKEND_URL` is configured (or during local dev via Vite's `/api` proxy to `http://127.0.0.1:5000`), scans are submitted to the Express backend so API keys stay server-side.
+- **Standalone Browser Mode**: When no backend responds to `/api/health`, image/audio/document heuristics and PDF exports run directly in the browser.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Scripts
 
-## Expanding the Oxlint configuration
+```bash
+npm install
+npm run dev      # Start Vite dev server (http://localhost:5173)
+npm run lint     # Run oxlint
+npm run build    # Build production bundle to dist/
+npm run preview  # Preview production build
+```
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+## Shared Pure-JS Modules
+
+The following four modules are mirrored identically from `../backend/services/` and verified byte-for-byte by `backend/tests/textPipelineAndDetector.test.js`:
+- `src/services/textDetector.js`
+- `src/services/textPipeline.js`
+- `src/services/pdfAnnotator.js`
+- `src/services/reportGenerator.js`

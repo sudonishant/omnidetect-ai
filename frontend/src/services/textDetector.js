@@ -1,50 +1,55 @@
-// AI-typical transitions and overused linguistic markers
-const TRANSITION_WORDS = [
-  'furthermore', 'moreover', 'additionally', 'consequently', 'therefore', 
-  'in summary', 'notably', 'foster', 'delve', 'testament', 'tapestry', 
-  'meticulously', 'revolutionize', 'crucial', 'essential', 'showcase'
+// AI-typical transitions and overused linguistic markers (single words & multi-word phrases)
+const TRANSITION_MARKERS = [
+  'furthermore', 'moreover', 'additionally', 'consequently', 'therefore',
+  'in summary', 'in conclusion', 'notably', 'foster', 'delve', 'testament',
+  'tapestry', 'meticulously', 'revolutionize', 'crucial', 'essential', 'showcase'
 ];
+
+const TRANSITION_REGEXES = TRANSITION_MARKERS.map(
+  marker => new RegExp(`\\b${marker.replace(/\s+/g, '\\s+')}\\b`, 'gi')
+);
 
 // First-person pronoun list (highly typical of human writing, rare in raw AI text)
 const HUMAN_PRONOUNS = ['i', 'me', 'my', 'myself', 'we', 'our', 'us', 'ourselves'];
 
 /**
- * Calculates transition word density (AI models write with high cohesive markers).
+ * Calculates transition marker density (supports both single words and multi-word phrases like "in summary").
  */
-function calculateTransitionDensity(words) {
-  if (words.length === 0) return 0;
+function calculateTransitionDensity(text, wordCount) {
+  if (!text || wordCount === 0) return 0;
   let count = 0;
-  words.forEach(w => {
-    if (TRANSITION_WORDS.includes(w)) count++;
-  });
-  return count / words.length;
+  for (const regex of TRANSITION_REGEXES) {
+    regex.lastIndex = 0;
+    const matches = text.match(regex);
+    if (matches) count += matches.length;
+  }
+  return count / wordCount;
 }
 
 /**
- * Calculates human pronoun density (Humans write with first-person context).
+ * Calculates human pronoun density (first-person pronouns).
  */
 function calculatePronounDensity(words) {
   if (words.length === 0) return 0;
   let count = 0;
-  words.forEach(w => {
+  for (const w of words) {
     if (HUMAN_PRONOUNS.includes(w)) count++;
-  });
+  }
   return count / words.length;
 }
 
 /**
  * Calculates passive voice patterns (e.g., "is created", "was developed").
- * AI writing overuses passive tense structures.
  */
 function calculatePassiveVoiceIndex(text) {
   const passiveRegex = /\b(is|am|are|was|were|be|been|being)\b\s+\b([a-z]+ed|written|taken|seen|done|given|chosen|known|made|built|run|kept|held|spent)\b/gi;
   const matches = text.match(passiveRegex) || [];
-  const wordsCount = text.split(/\s+/).length;
+  const wordsCount = text.split(/\s+/).filter(Boolean).length;
   return wordsCount > 0 ? matches.length / wordsCount : 0;
 }
 
 /**
- * Computes natural character bigram entropy.
+ * Computes conditional character bigram entropy.
  */
 function calculateBigramEntropy(text) {
   const cleanText = text.toLowerCase().replace(/[^a-z\s]/g, '');
@@ -63,9 +68,7 @@ function calculateBigramEntropy(text) {
   }
 
   let entropy = 0;
-  const bigrams = Object.keys(bigramCounts);
-
-  for (const bigram of bigrams) {
+  for (const bigram of Object.keys(bigramCounts)) {
     const char1 = bigram[0];
     const countBigram = bigramCounts[bigram];
     const countChar1 = charCounts[char1];
@@ -81,7 +84,7 @@ function calculateBigramEntropy(text) {
 
 /**
  * Calculates sentence length variation (Burstiness CV).
- * Human coefficient of variation is >0.4; AI is highly uniform (<0.25).
+ * Human coefficient of variation is typically >0.4; AI is more uniform (<0.25).
  */
 function calculateBurstinessCV(text) {
   const sentences = text
@@ -93,7 +96,7 @@ function calculateBurstinessCV(text) {
     return { cv: 0, sd: 0, mean: 0, count: sentences.length };
   }
 
-  const wordCounts = sentences.map(s => s.split(/\s+/).length);
+  const wordCounts = sentences.map(s => s.split(/\s+/).filter(Boolean).length);
   const mean = wordCounts.reduce((a, b) => a + b, 0) / wordCounts.length;
 
   const squaredDifferencesSum = wordCounts.reduce((sum, count) => {
@@ -109,13 +112,7 @@ function calculateBurstinessCV(text) {
 /**
  * Computes Lexical Richness (Type-Token Ratio - TTR).
  */
-function calculateLexicalRichness(text) {
-  const words = text
-    .toLowerCase()
-    .replace(/[^\w\s]/g, '')
-    .split(/\s+/)
-    .filter(w => w.length > 0);
-
+function calculateLexicalRichness(words) {
   if (words.length === 0) return 0;
   const uniqueWords = new Set(words);
   return uniqueWords.size / words.length;
@@ -123,27 +120,26 @@ function calculateLexicalRichness(text) {
 
 /**
  * Calculates word length distribution entropy.
- * Human writing uses highly varied word lengths (combination of short/long).
- * AI writing keeps word lengths highly structured.
  */
 function calculateWordLengthEntropy(words) {
   if (words.length === 0) return 0;
-  const lengths = words.map(w => w.length);
   const freqs = {};
-  
-  lengths.forEach(l => freqs[l] = (freqs[l] || 0) + 1);
-  
+  for (const w of words) {
+    const len = w.length;
+    freqs[len] = (freqs[len] || 0) + 1;
+  }
+
   let entropy = 0;
-  Object.values(freqs).forEach(count => {
+  for (const count of Object.values(freqs)) {
     const p = count / words.length;
     entropy -= p * Math.log2(p);
-  });
-  
+  }
+
   return entropy;
 }
 
 /**
- * Flags AI-typical keywords.
+ * Flags AI-typical keywords and phrases.
  */
 function flagAiKeywords(text) {
   const matches = [];
@@ -156,27 +152,24 @@ function flagAiKeywords(text) {
     'furthermore': 'Paragraph logical connector.',
     'moreover': 'Paragraph logical connector.',
     'in conclusion': 'Formulaic transition ending.',
+    'in summary': 'Formulaic summary connector.',
     'meticulously': 'Task completion descriptor adverb.',
     'revolutionize': 'Product description buzzword.',
     'beacon': 'Metaphorical summary cliché.',
     'foster': 'Collaborative instruction prompt overused verb.'
   };
 
-  for (const keyword in AI_KEYWORDS) {
-    const matchRegex = new RegExp(`\\b(${keyword})\\b`, 'gi');
+  for (const [keyword, explanation] of Object.entries(AI_KEYWORDS)) {
+    const matchRegex = new RegExp(`\\b(${keyword.replace(/\s+/g, '\\s+')})\\b`, 'gi');
     let occurrences = 0;
     while (matchRegex.exec(text) !== null) {
       occurrences++;
     }
 
     if (occurrences > 0) {
-      matches.push({
-        keyword,
-        occurrences,
-        explanation: AI_KEYWORDS[keyword],
-        weight: keyword === 'delve' || keyword === 'tapestry' ? 2.0 : 1.0
-      });
-      scoreContribution += (keyword === 'delve' || keyword === 'tapestry' ? 2.0 : 1.0) * occurrences;
+      const weight = keyword === 'delve' || keyword === 'tapestry' ? 2.0 : 1.0;
+      matches.push({ keyword, occurrences, explanation, weight });
+      scoreContribution += weight * occurrences;
     }
   }
 
@@ -184,14 +177,19 @@ function flagAiKeywords(text) {
 }
 
 /**
- * Main advanced local text AI detector logic without external APIs.
+ * Main local text AI detector logic without external APIs.
  */
 export function analyzeTextLocally(text) {
   if (!text || text.trim().length < 15) {
     return {
       aiProbability: 0,
       confidence: 0,
-      metrics: {},
+      metrics: {
+        wordsCount: text ? text.trim().split(/\s+/).filter(Boolean).length : 0,
+        charsCount: text ? text.trim().length : 0,
+        avgWordLength: 0,
+        burstiness: 0
+      },
       flaggedWords: [],
       verdict: 'Too short to analyze'
     };
@@ -203,53 +201,38 @@ export function analyzeTextLocally(text) {
     .replace(/[^\w\s]/g, '')
     .split(/\s+/)
     .filter(w => w.length > 0);
-  
+
   const wordCount = words.length;
+  const avgWordLength = wordCount > 0
+    ? Math.round((words.reduce((sum, w) => sum + w.length, 0) / wordCount) * 100) / 100
+    : 0;
 
   const charEntropy = calculateBigramEntropy(cleanText);
   const burstiness = calculateBurstinessCV(cleanText);
-  const richness = calculateLexicalRichness(cleanText);
+  const richness = calculateLexicalRichness(words);
   const { matches, scoreContribution } = flagAiKeywords(cleanText);
-  
-  const transDensity = calculateTransitionDensity(words);
+
+  const transDensity = calculateTransitionDensity(cleanText, wordCount);
   const pronounDensity = calculatePronounDensity(words);
   const passiveVoiceIndex = calculatePassiveVoiceIndex(cleanText);
   const wordLengthEntropy = calculateWordLengthEntropy(words);
 
-  // 1. Perplexity Index (Predictability)
-  // Human character transition entropy is >3.5 bits. AI writing is <3.2 bits.
-  let perplexityScore = Math.max(0, Math.min(100, (3.8 - charEntropy) * 165));
+  const perplexityScore = Math.max(0, Math.min(100, (3.8 - charEntropy) * 165));
+  const burstinessScore = Math.max(0, Math.min(100, (0.50 - burstiness.cv) * 220));
+  const pronounScore = Math.max(0, Math.min(100, (0.02 - pronounDensity) * 5000));
+  const transitionScore = Math.max(0, Math.min(100, (transDensity - 0.01) * 3500));
+  const passiveScore = Math.max(0, Math.min(100, passiveVoiceIndex * 1500));
+  const wordLengthScore = Math.max(0, Math.min(100, (3.2 - wordLengthEntropy) * 250));
+  const keywordScore = Math.min(100, (scoreContribution / (wordCount || 1)) * 800);
 
-  // 2. Burstiness Index (Coefficient of Variation)
-  // Human sentence CV is usually >0.45. AI writing sentence CV is uniform (<0.22).
-  let burstinessScore = Math.max(0, Math.min(100, (0.50 - burstiness.cv) * 220));
-
-  // 3. Pronoun Index (First-person pronouns are human markers)
-  // Pronoun density < 0.6% indicates AI. Pronoun density > 1.8% indicates Human.
-  let pronounScore = Math.max(0, Math.min(100, (0.02 - pronounDensity) * 5000));
-
-  // 4. Transition Density Index (AI overuses transitions)
-  // Transition density > 3% indicates AI. Transition density < 1.2% indicates Human.
-  let transitionScore = Math.max(0, Math.min(100, (transDensity - 0.01) * 3500));
-
-  //  passive tense index
-  let passiveScore = Math.max(0, Math.min(100, passiveVoiceIndex * 1500));
-
-  // 5. Word Length Entropy (Word length variance)
-  // Human word length entropy is usually >3.1. AI writing uses uniform word lengths (<2.8).
-  let wordLengthScore = Math.max(0, Math.min(100, (3.2 - wordLengthEntropy) * 250));
-
-  // 6. Keyword score
-  let keywordScore = Math.min(100, (scoreContribution / (wordCount || 1)) * 800);
-
-  // Weighted Forensic combination:
+  // Weighted combination:
   // Perplexity (20%), Burstiness CV (20%), Pronouns (15%), Transitions (15%), Word Length (15%), Passive Tense (10%), Buzzwords (5%)
-  let aiProbability = 
-    (perplexityScore * 0.20) + 
-    (burstinessScore * 0.20) + 
-    (pronounScore * 0.15) + 
-    (transitionScore * 0.15) + 
-    (wordLengthScore * 0.15) + 
+  let aiProbability =
+    (perplexityScore * 0.20) +
+    (burstinessScore * 0.20) +
+    (pronounScore * 0.15) +
+    (transitionScore * 0.15) +
+    (wordLengthScore * 0.15) +
     (passiveScore * 0.10) +
     (keywordScore * 0.05);
 
@@ -277,10 +260,11 @@ export function analyzeTextLocally(text) {
       burstiness: Math.round(burstiness.sd * 100) / 100,
       burstinessCv: Math.round(burstiness.cv * 100) / 100,
       lexicalRichness: Math.round(richness * 100),
-      pronounDensity: Math.round(pronounDensity * 1000) / 10, // display as %
-      transDensity: Math.round(transDensity * 1000) / 10, // display as %
-      passiveVoice: Math.round(passiveVoiceIndex * 1000) / 10, // display as %
+      pronounDensity: Math.round(pronounDensity * 1000) / 10,
+      transDensity: Math.round(transDensity * 1000) / 10,
+      passiveVoice: Math.round(passiveVoiceIndex * 1000) / 10,
       wordLengthEntropy: Math.round(wordLengthEntropy * 100) / 100,
+      avgWordLength,
       sentencesCount: burstiness.count,
       wordsCount: wordCount,
       charsCount: cleanText.length
@@ -291,12 +275,15 @@ export function analyzeTextLocally(text) {
 }
 
 /**
- * Call the GPTZero API with the provided text.
+ * Calls the GPTZero API with the provided text and a request timeout.
  */
 export async function analyzeWithGptZero(text, apiKey) {
   if (!apiKey) {
     throw new Error('GPTZero API key not provided');
   }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
 
   try {
     const response = await fetch('https://api.gptzero.me/v2/predict/text', {
@@ -306,7 +293,8 @@ export async function analyzeWithGptZero(text, apiKey) {
         'Content-Type': 'application/json',
         'Accept': 'application/json'
       },
-      body: JSON.stringify({ document: text })
+      body: JSON.stringify({ document: text }),
+      signal: controller.signal
     });
 
     if (!response.ok) {
@@ -315,10 +303,10 @@ export async function analyzeWithGptZero(text, apiKey) {
     }
 
     const data = await response.json();
-    
+
     const probabilities = data.documents?.[0] || {};
     const aiProbability = Math.round((probabilities.completely_generated_prob || 0) * 100);
-    
+
     let verdict = 'Likely Human';
     if (aiProbability > 72) {
       verdict = 'Likely AI-Generated';
@@ -331,15 +319,14 @@ export async function analyzeWithGptZero(text, apiKey) {
       confidence: Math.round((probabilities.confidence || 0.9) * 100),
       metrics: {
         sentencesCount: probabilities.num_sentences || 0,
-        wordsCount: text.split(/\s+/).length,
+        wordsCount: text.split(/\s+/).filter(Boolean).length,
         averagePerplexity: Math.round((probabilities.average_generated_prob || 0) * 100),
         burstiness: Math.round((probabilities.burstiness || 0) * 100) / 100
       },
       verdict,
       rawGptZero: data
     };
-  } catch (error) {
-    console.error('GPTZero API request failed:', error);
-    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
 }

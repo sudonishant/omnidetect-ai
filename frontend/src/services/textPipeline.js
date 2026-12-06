@@ -1,6 +1,7 @@
 /**
  * Text Pipeline — Structured block extraction with academic exclusion filters.
- * Splits raw text into paragraph blocks and applies iThenticate-style filters.
+ * Splits raw text into paragraph blocks (or consumes pre-extracted PDF layout blocks)
+ * and applies iThenticate-style exclusion filters.
  */
 
 const REFERENCE_HEADERS = [
@@ -15,13 +16,11 @@ const REFERENCE_HEADERS = [
  */
 export function splitIntoSentences(text) {
   if (!text || text.trim().length === 0) return [];
-  // Split on sentence-ending punctuation followed by space or end-of-string
-  const sentences = text
+  return text
     .replace(/([.!?])\s+/g, '$1|||SPLIT|||')
     .split('|||SPLIT|||')
     .map(s => s.trim())
     .filter(s => s.length > 0);
-  return sentences;
 }
 
 /**
@@ -40,36 +39,36 @@ function countWords(text) {
  */
 function isQuotedBlock(text) {
   const trimmed = text.trim();
-  // Check standard quotes "", curly quotes \u201C\u201D, single quotes ''
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith('\u201C') && trimmed.endsWith('\u201D')) ||
-      (trimmed.startsWith('\u2018') && trimmed.endsWith('\u2019')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length > 2)) {
-    return true;
-  }
-  return false;
+  return (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length > 2) ||
+    (trimmed.startsWith('\u201C') && trimmed.endsWith('\u201D') && trimmed.length > 2) ||
+    (trimmed.startsWith('\u2018') && trimmed.endsWith('\u2019') && trimmed.length > 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length > 2)
+  );
 }
 
 /**
- * Check if a block starts with a bibliography/references header.
- * @param {string} text
+ * Check if a raw (line-break preserved) block starts with a bibliography/references header.
+ * @param {string} rawBlockText
  * @returns {boolean}
  */
-function isReferenceHeader(text) {
-  const firstLine = text.split('\n')[0].trim().toLowerCase();
-  // Remove trailing colon or period
+function isReferenceHeader(rawBlockText) {
+  const normalizedNewlines = rawBlockText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const firstLine = normalizedNewlines.split('\n')[0].trim().toLowerCase();
   const cleaned = firstLine.replace(/[:.\s]+$/, '');
   return REFERENCE_HEADERS.includes(cleaned);
 }
 
 /**
- * Process raw text into structured blocks with academic exclusion filters.
+ * Process raw text (or PDF layout blocks with bbox metadata) into structured blocks
+ * with academic exclusion filters.
  * @param {string} rawText - The full document text
- * @param {object} options - Filter options
+ * @param {object} [options={}] - Filter options
  * @param {boolean} [options.excludeQuotes=true] - Exclude quoted blocks
  * @param {boolean} [options.excludeReferences=true] - Exclude bibliography sections
  * @param {boolean} [options.excludeShort=true] - Exclude blocks with too few words
  * @param {number} [options.minWordCount=10] - Minimum word count threshold
+ * @param {Array|null} [options.pdfBlocks=null] - Optional pre-extracted PDF blocks containing { text, pageNumber, bbox }
  * @returns {{ blocks: Array, totalBlocks: number, excludedBlocks: number, totalWords: number }}
  */
 export function processTextIntoBlocks(rawText, options = {}) {
@@ -77,44 +76,64 @@ export function processTextIntoBlocks(rawText, options = {}) {
     excludeQuotes = true,
     excludeReferences = true,
     excludeShort = true,
-    minWordCount = 10
+    minWordCount = 10,
+    pdfBlocks = null
   } = options;
 
-  if (!rawText || rawText.trim().length === 0) {
+  let entries = [];
+
+  if (Array.isArray(pdfBlocks) && pdfBlocks.length > 0) {
+    entries = pdfBlocks
+      .filter(b => b && typeof b.text === 'string' && b.text.trim().length > 0)
+      .map(b => ({
+        rawText: b.text.trim(),
+        pageNumber: b.pageNumber ?? null,
+        bbox: b.bbox ?? null
+      }));
+  } else {
+    if (!rawText || rawText.trim().length === 0) {
+      return { blocks: [], totalBlocks: 0, excludedBlocks: 0, totalWords: 0 };
+    }
+
+    const canonical = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    let paragraphs = canonical
+      .split(/\n\s*\n/)
+      .map(block => block.trim())
+      .filter(block => block.length > 0);
+
+    // For long single-paragraph text with no blank-line breaks, group every 3 sentences
+    if (paragraphs.length <= 1 && canonical.length > 500) {
+      const singleBlock = paragraphs[0] || canonical.trim();
+      const firstLineRef = isReferenceHeader(singleBlock);
+      if (!firstLineRef) {
+        paragraphs = splitIntoSentences(canonical)
+          .reduce((acc, sentence, idx) => {
+            const groupIdx = Math.floor(idx / 3);
+            if (!acc[groupIdx]) acc[groupIdx] = [];
+            acc[groupIdx].push(sentence);
+            return acc;
+          }, [])
+          .map(group => group.join(' '));
+      }
+    }
+
+    entries = paragraphs.map(p => ({ rawText: p, pageNumber: null, bbox: null }));
+  }
+
+  if (entries.length === 0) {
     return { blocks: [], totalBlocks: 0, excludedBlocks: 0, totalWords: 0 };
   }
 
-  // Step 1: Split by double newlines (paragraph boundaries)
-  const rawBlocks = rawText
-    .split(/\n\s*\n/)
-    .map(block => block.trim())
-    .filter(block => block.length > 0);
-
-  // If no paragraph breaks found, split by single newlines or treat as one block
-  let paragraphs = rawBlocks;
-  if (paragraphs.length <= 1 && rawText.length > 500) {
-    // Try splitting by sentences for long single-paragraph text
-    paragraphs = splitIntoSentences(rawText)
-      .reduce((acc, sentence, idx) => {
-        // Group every 3 sentences into a block
-        const groupIdx = Math.floor(idx / 3);
-        if (!acc[groupIdx]) acc[groupIdx] = [];
-        acc[groupIdx].push(sentence);
-        return acc;
-      }, [])
-      .map(group => group.join(' '));
-  }
-
-  // Step 2: Process each block
   let referencesSectionFound = false;
   let totalWords = 0;
   let excludedCount = 0;
 
-  const blocks = paragraphs.map((text, index) => {
-    // Normalize
-    const normalizedText = text
+  const blocks = entries.map((entry, index) => {
+    // Check reference header BEFORE collapsing newlines so "References\n1. Smith..." matches
+    const startsRefSection = isReferenceHeader(entry.rawText);
+
+    const normalizedText = entry.rawText
       .replace(/\s+/g, ' ')
-      .replace(/\r\n/g, '\n')
       .trim();
 
     const wordCount = countWords(normalizedText);
@@ -123,8 +142,7 @@ export function processTextIntoBlocks(rawText, options = {}) {
     let exclude = false;
     let excludeReason = null;
 
-    // Check bibliography header (once found, all subsequent blocks are excluded)
-    if (excludeReferences && !referencesSectionFound && isReferenceHeader(normalizedText)) {
+    if (excludeReferences && !referencesSectionFound && startsRefSection) {
       referencesSectionFound = true;
       exclude = true;
       excludeReason = 'references';
@@ -133,13 +151,11 @@ export function processTextIntoBlocks(rawText, options = {}) {
       excludeReason = 'references';
     }
 
-    // Check quotes (only if not already excluded)
     if (!exclude && excludeQuotes && isQuotedBlock(normalizedText)) {
       exclude = true;
       excludeReason = 'quote';
     }
 
-    // Check length (only if not already excluded)
     if (!exclude && excludeShort && wordCount < minWordCount) {
       exclude = true;
       excludeReason = 'too_short';
@@ -147,13 +163,18 @@ export function processTextIntoBlocks(rawText, options = {}) {
 
     if (exclude) excludedCount++;
 
-    return {
+    const blockObj = {
       text: normalizedText,
       blockIndex: index,
       wordCount,
       exclude,
       excludeReason
     };
+
+    if (entry.pageNumber !== null) blockObj.pageNumber = entry.pageNumber;
+    if (entry.bbox !== null) blockObj.bbox = entry.bbox;
+
+    return blockObj;
   });
 
   return {
