@@ -138,6 +138,7 @@ describe('Express API integration', () => {
     const first = await firstResp.json();
     assert.equal(first.cached, false);
     assert.ok(first.scanId);
+    assert.ok(first.accessToken);
     assert.equal(first.pdfStatus?.reportReady, true);
 
     // Identical options hit cache
@@ -149,6 +150,7 @@ describe('Express API integration', () => {
     const cached = await cachedResp.json();
     assert.equal(cached.cached, true);
     assert.equal(cached.scanId, first.scanId);
+    assert.ok(cached.accessToken);
 
     // Different option bypasses cache
     const diffResp = await fetch(`${baseUrl}/api/scan`, {
@@ -160,8 +162,26 @@ describe('Express API integration', () => {
     assert.equal(diff.cached, false);
     assert.notEqual(diff.scanId, first.scanId);
 
-    // Download generated forensic report PDF
-    const pdfResp = await fetch(`${baseUrl}/api/scan/${first.scanId}/download/report`);
+    // OD-001: UUID alone (missing/tampered token) must be rejected with 403
+    const unauthGet = await fetch(`${baseUrl}/api/scan/${first.scanId}`);
+    assert.equal(unauthGet.status, 403);
+    const unauthPdf = await fetch(`${baseUrl}/api/scan/${first.scanId}/download/report`);
+    assert.equal(unauthPdf.status, 403);
+    const badTokPdf = await fetch(`${baseUrl}/api/scan/${first.scanId}/download/report`, {
+      headers: { 'X-Scan-Token': '9999999999999.tampered' }
+    });
+    assert.equal(badTokPdf.status, 403);
+
+    // Valid token allows fetching metadata and report PDF
+    const authGet = await fetch(`${baseUrl}/api/scan/${first.scanId}`, {
+      headers: { 'X-Scan-Token': first.accessToken }
+    });
+    assert.equal(authGet.status, 200);
+
+    // Download generated forensic report PDF with valid capability token
+    const pdfResp = await fetch(`${baseUrl}/api/scan/${first.scanId}/download/report`, {
+      headers: { 'X-Scan-Token': first.accessToken }
+    });
     assert.equal(pdfResp.status, 200);
     assert.equal(pdfResp.headers.get('content-type'), 'application/pdf');
     const pdfBuf = Buffer.from(await pdfResp.arrayBuffer());

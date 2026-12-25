@@ -33,6 +33,66 @@ const MAX_UPLOAD_BYTES = 30 * 1024 * 1024; // 30 MB
 const MAX_OUTPUT_FILES = Number(process.env.MAX_OUTPUT_FILES) || 200;
 const OUTPUT_TTL_MS = Number(process.env.OUTPUT_TTL_MS) || 24 * 60 * 60 * 1000; // 24h
 const SCAN_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
+const SCAN_TOKEN_SECRET = process.env.SCAN_TOKEN_SECRET || crypto.randomBytes(32).toString('hex');
+const SCAN_TOKEN_TTL_MS = Number(process.env.SCAN_TOKEN_TTL_MS) || 60 * 60 * 1000; // 1h
+
+function signScanAccessToken(scanId) {
+  const expiresAt = Date.now() + SCAN_TOKEN_TTL_MS;
+  const payload = `${scanId}.${expiresAt}`;
+  const mac = crypto
+    .createHmac('sha256', SCAN_TOKEN_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return {
+    accessToken: `${expiresAt}.${mac}`,
+    accessTokenExpiresAt: new Date(expiresAt).toISOString()
+  };
+}
+
+function verifyScanAccessToken(scanId, token) {
+  if (typeof token !== 'string' || !token.includes('.')) return false;
+  const dotIdx = token.indexOf('.');
+  const expiresRaw = token.slice(0, dotIdx);
+  const providedMac = token.slice(dotIdx + 1);
+  if (!/^\d+$/.test(expiresRaw) || !providedMac) return false;
+  const expiresAt = Number(expiresRaw);
+  if (!Number.isFinite(expiresAt) || Date.now() > expiresAt) return false;
+
+  const expectedMac = crypto
+    .createHmac('sha256', SCAN_TOKEN_SECRET)
+    .update(`${scanId}.${expiresAt}`)
+    .digest('base64url');
+  const bufA = Buffer.from(providedMac, 'utf8');
+  const bufB = Buffer.from(expectedMac, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function extractScanAccessToken(req) {
+  const headerToken = req.headers['x-scan-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  if (req.query && typeof req.query.token === 'string' && req.query.token.trim()) {
+    return req.query.token.trim();
+  }
+  return '';
+}
+
+function requireScanAccess(req, res, scanId) {
+  const token = extractScanAccessToken(req);
+  if (!verifyScanAccessToken(scanId, token)) {
+    res.status(403).json({
+      error: 'Forbidden: A valid, unexpired scan access token is required.'
+    });
+    return false;
+  }
+  return true;
+}
 
 const SUSPECT_METADATA_PATTERNS = [
   { label: 'stable diffusion', regex: /\bstable[\s_-]?diffusion\b/i },
@@ -558,7 +618,10 @@ app.post('/api/scan', heavyLimiter, upload.single('file'), async (req, res, next
       cachedResult.cached = true;
       cachedResult.scanId = cachedScan.id;
       cachedResult.fileName = fileName;
-      return res.json(cachedResult);
+      return res.json({
+        ...cachedResult,
+        ...signScanAccessToken(cachedScan.id)
+      });
     }
 
     emitProgress({ stage: 'extracting', percent: 15, message: 'Extracting text blocks...' });
@@ -684,7 +747,10 @@ app.post('/api/scan', heavyLimiter, upload.single('file'), async (req, res, next
     pruneOldOutputs(); // Best-effort non-blocking retention cleanup
 
     emitProgress({ stage: 'complete', percent: 100, message: 'Scan complete!' });
-    return res.json(scanResult);
+    return res.json({
+      ...scanResult,
+      ...signScanAccessToken(scanId)
+    });
   } catch (error) {
     emitProgress({ stage: 'error', percent: 0, message: error.message });
     return next(error);
@@ -720,6 +786,7 @@ app.get('/api/scan/:scanId/download/:type', (req, res) => {
   if (!SCAN_ID_REGEX.test(scanId)) {
     return res.status(400).json({ error: 'Invalid scan ID format.' });
   }
+  if (!requireScanAccess(req, res, scanId)) return;
 
   const scan = getScanById(scanId);
   if (!scan) {
@@ -764,6 +831,7 @@ app.get('/api/scan/:scanId', (req, res) => {
   if (!SCAN_ID_REGEX.test(scanId)) {
     return res.status(400).json({ error: 'Invalid scan ID format.' });
   }
+  if (!requireScanAccess(req, res, scanId)) return;
 
   const scan = getScanById(scanId);
   if (!scan) return res.status(404).json({ error: 'Scan not found' });

@@ -63,6 +63,7 @@ export default function ScanResultsPage({ scanResult, onReset, originalFile, def
 
   const {
     scanId,
+    accessToken,
     fileName = 'Document',
     totalBlocks = 0,
     totalWords = 0,
@@ -235,7 +236,8 @@ export default function ScanResultsPage({ scanResult, onReset, originalFile, def
         });
         triggerBlobDownload(new Blob([highlightedBytes], { type: 'application/pdf' }), `${safeBase}_highlighted.pdf`);
       } else if (sourceMode === 'backend' && scanId) {
-        const resp = await fetch(apiUrl(`/api/scan/${encodeURIComponent(scanId)}/download/highlighted`));
+        const headers = accessToken ? { 'X-Scan-Token': accessToken } : {};
+        const resp = await fetch(apiUrl(`/api/scan/${encodeURIComponent(scanId)}/download/highlighted`), { headers });
         if (!resp.ok) {
           const errData = await resp.json().catch(() => ({}));
           throw new Error(errData.error || `HTTP ${resp.status}`);
